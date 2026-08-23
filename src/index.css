@@ -1,0 +1,136 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Backgrounds & Surfaces */
+  --color-background: #fafaf9;        /* soft stone white */
+  --color-surface: #ffffff;
+  --color-surface-hover: #f5f5f0;
+  --color-surface-subtle: #f4f4f0;
+  --color-border-subtle: #e7e5e4;
+  --color-border: #d6d3d1;
+
+  /* Dark mode surfaces */
+  --color-background-dark: #0a0f0d;
+  --color-surface-dark: #111814;
+  --color-surface-hover-dark: #181e1a;
+  --color-border-subtle-dark: #1f2a1f;
+  --color-border-dark: #162016;
+
+  /* Text */
+  --color-text-primary: #1c1917;       /* near black, warm */
+  --color-text-secondary: #78716c;      /* warm gray */
+  --color-text-tertiary: #a8a29e;       /* muted */
+  --color-text-inverse: #fafaf9;        /* light on dark */
+
+  /* Emerald — progress & consistency */
+  --color-emerald-50: #ecfdf5;
+  --color-emerald-100: #d1fae5;
+  --color-emerald-200: #a7f3d0;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-emerald-500: #10b981;
+  --color-emerald-600: #059669;
+  --color-emerald-700: #047857;
+  --color-emerald-800: #065f46;
+  --color-emerald-900: #064e3b;
+
+  /* Emerald dark adjustments (brighter for dark surfaces) */
+  --color-emerald-dark-50: #064e3b;
+  --color-emerald-dark-100: #065f46;
+  --color-emerald-dark-200: #047857;
+  --color-emerald-dark-300: #10b981;
+  --color-emerald-dark-400: #34d399;
+  --color-emerald-dark-500: #6ee7b7;
+  --color-emerald-dark-600: #a7f3d0;
+
+  /* Amber — streaks & achievements */
+  --color-amber-50: #fffbeb;
+  --color-amber-100: #fef3c7;
+  --color-amber-200: #fde68a;
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-amber-500: #f59e0b;
+  --color-amber-600: #d97706;
+
+  /* Red — destructive only */
+  --color-red-500: #ef4444;
+  --color-red-600: #dc2626;
+
+  /* Blue / Purple — secondary accents */
+  --color-indigo-500: #6366f1;
+  --color-violet-500: #8b5cf6;
+  --color-indigo-600: #4f46e5;
+
+  /* Typography scale */
+  --text-3xs: 0.625rem;
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+  --text-4xl: 2.25rem;
+  --text-5xl: 3rem;
+  --leading-tight: 1.1;
+  --leading-snug: 1.25;
+  --leading-normal: 1.5;
+
+  /* Radius */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  /* Spacing (4px grid) */
+  --space-1: 0.25rem;   /* 4px */
+  --space-2: 0.5rem;    /* 8px */
+  --space-3: 0.75rem;   /* 12px */
+  --space-4: 1rem;      /* 16px */
+  --space-5: 1.25rem;   /* 20px */
+  --space-6: 1.5rem;    /* 24px */
+  --space-8: 2rem;      /* 32px */
+  --space-10: 2.5rem;   /* 40px */
+  --space-12: 3rem;     /* 48px */
+  --space-16: 4rem;     /* 64px */
+  --space-20: 5rem;     /* 80px */
+  --space-24: 6rem;     /* 96px */
+}
+
+/* Base */
+html { scroll-behavior: smooth; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+body { font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; background-color: #fafaf9; color: #1c1917; }
+
+/* Dark mode via class */
+.dark body { background-color: #0a0f0d; color: #fafaf9; }
+.dark .bg-background { background-color: #0a0f0d !important; }
+.dark .bg-surface { background-color: #111814 !important; border-color: #162016 !important; }
+.dark .bg-surface-hover { background-color: #181e1a !important; }
+.dark .text-text-primary { color: #fafaf9 !important; }
+.dark .text-text-secondary { color: #a8a29e !important; }
+.dark .text-text-tertiary { color: #78716c !important; }
+.dark .border-subtle { border-color: #1f2a1f !important; }
+.dark .border-default { border-color: #162016 !important; }
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #d6d3d1; border-radius: 4px; }
+.dark ::-webkit-scrollbar-thumb { background: #162016; }
+::-webkit-scrollbar-thumb:hover { background: #a8a29e; }
+.dark ::-webkit-scrollbar-thumb:hover { background: #1f2a1f; }
+
+/* Focus ring */
+*:focus-visible { outline: 2px solid #10b981; outline-offset: 2px; border-radius: 4px; }
+.dark *:focus-visible { outline-color: #34d399; }
+
+/* Selection */
+::selection { background: rgba(16, 185, 129, 0.15); color: inherit; }
+.dark ::selection { background: rgba(52, 211, 153, 0.15); }
