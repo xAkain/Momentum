@@ -162,3 +162,15 @@ CREATE POLICY "XP: users access own" ON xp_transactions FOR ALL USING (auth.uid(
 CREATE POLICY "Streaks: users access own" ON streaks FOR ALL USING (auth.uid() = user_id);
 CREATE POLICY "Notifications: users access own" ON notifications FOR ALL USING (auth.uid() = user_id);
 CREATE POLICY "Settings: users access own" ON settings FOR ALL USING (auth.uid() = user_id);
+
+-- Phase 2A additions
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS icon_name TEXT DEFAULT 'circle';
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS reminder_hour INTEGER DEFAULT 8;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS reminder_enabled BOOLEAN DEFAULT false;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS start_date DATE DEFAULT CURRENT_DATE;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS is_paused BOOLEAN DEFAULT false;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0;
+ALTER TABLE habits ADD COLUMN IF NOT EXISTS color_hex TEXT DEFAULT '#10b981';
+
+ALTER TABLE habit_completions ADD COLUMN IF NOT EXISTS notes TEXT;

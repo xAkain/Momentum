@@ -31,6 +31,14 @@ export interface HabitType {
   is_active: boolean;
   rest_days: number[];
   freeze_uses_remaining: number;
+  icon_name: string;
+  notes: string | null;
+  reminder_hour: number;
+  reminder_enabled: boolean;
+  start_date: string;
+  is_paused: boolean;
+  sort_order: number;
+  color_hex: string;
   created_at: string;
   updated_at: string;
 }
@@ -42,6 +50,7 @@ export interface HabitCompletion {
   completed_at: string;
   value: number;
   source: 'manual' | 'import' | 'recovery';
+  notes: string | null;
   created_at: string;
 }
 
