@@ -1,148 +1,242 @@
-import { useState, useMemo } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { addDays, enumerateDays, formatDateKey, formatLongDate, startOfWeek, type DateKey } from '../lib/dates';
 import { calculateDailyConsistency } from '../lib/streaks';
-import type { HabitType, HabitCompletion } from '../types';
+import { buildCompletionIndex, type CompletionIndex } from '../lib/completions';
+import type { Habit, HabitCompletion } from '../types';
 
 interface HeatmapProps {
-  habits: HabitType[];
+  habits: Habit[];
   completions: HabitCompletion[];
-  onDayClick?: (date: Date, consistency: any) => void;
+  today: DateKey;
+  onSelectDay?: (date: DateKey) => void;
   habitId?: string;
-  height?: number;
 }
 
-const LEVEL_COLORS = [
-  'bg-stone-200 dark:bg-stone-800',  // 0
-  'bg-emerald-200 dark:bg-emerald-900', // 1-25%
-  'bg-emerald-300 dark:bg-emerald-800', // 26-50%
-  'bg-emerald-400 dark:bg-emerald-700', // 51-75%
-  'bg-emerald-500 dark:bg-emerald-600', // 76-99%
-  'bg-emerald-600 dark:bg-emerald-400', // 100%
+const WEEK_COUNT = 53;
+const TOTAL_DAYS = WEEK_COUNT * 7;
+
+const LEVEL_CLASSES = [
+  'bg-stone-200 dark:bg-stone-800',
+  'bg-emerald-200 dark:bg-emerald-900',
+  'bg-emerald-300 dark:bg-emerald-800',
+  'bg-emerald-400 dark:bg-emerald-700',
+  'bg-emerald-500 dark:bg-emerald-600',
+  'bg-emerald-600 dark:bg-emerald-400',
 ];
 
-export function Heatmap({ habits, completions, onDayClick, habitId, height = 160 }: HeatmapProps) {
-  const [hoveredDay, setHoveredDay] = useState<Date | null>(null);
-  const [hoveredConsistency, setHoveredConsistency] = useState<any>(null);
+function levelForPercent(percent: number): number {
+  if (percent <= 0) return 0;
+  if (percent <= 25) return 1;
+  if (percent <= 50) return 2;
+  if (percent <= 75) return 3;
+  if (percent < 100) return 4;
+  return 5;
+}
 
-  // Generate ~53 weeks of days (371 days)
-  const days = useMemo(() => {
-    const result: { date: Date; display: string }[] = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    // Start from 371 days ago
-    const start = new Date(today);
-    start.setDate(today.getDate() - 371);
-    for (let i = 0; i < 371; i++) {
-      const d = new Date(start);
-      d.setDate(start.getDate() + i);
-      result.push({
-        date: new Date(d),
-        display: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+/**
+ * Yearly consistency grid.
+ *
+ * Performance: one pass over the year builds a per-day summary map, instead of
+ * rebuilding a Set of every completion inside each of 371 cells (and again on
+ * every hover). Accessibility: a single roving tab stop with arrow-key
+ * navigation rather than 371 tab stops.
+ */
+export function Heatmap({ habits, completions, today, onSelectDay, habitId }: HeatmapProps) {
+  const [focusIndex, setFocusIndex] = useState<number>(() => TOTAL_DAYS - 1);
+  const [activeDay, setActiveDay] = useState<DateKey | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleHabits = useMemo(
+    () => (habitId ? habits.filter((habit) => habit.id === habitId) : habits),
+    [habits, habitId],
+  );
+
+  const index: CompletionIndex = useMemo(() => {
+    const source = habitId ? completions.filter((completion) => completion.habit_id === habitId) : completions;
+    return buildCompletionIndex(source);
+  }, [completions, habitId]);
+
+  const dayStats = useMemo(() => {
+    const start = addDays(startOfWeek(today), -7 * (WEEK_COUNT - 1));
+    const stats = new Map<DateKey, { percent: number; completed: number; scheduled: number }>();
+    for (const day of enumerateDays(start, today)) {
+      const completedIds = new Set(index.get(day)?.keys() ?? []);
+      const consistency = calculateDailyConsistency(visibleHabits, completedIds, day);
+      stats.set(day, {
+        percent: consistency.consistencyPercent,
+        completed: consistency.completedCount,
+        scheduled: consistency.scheduledCount,
       });
     }
-    return result;
-  }, []);
+    return { start, stats };
+  }, [visibleHabits, index, today]);
 
-  const getLevel = (date: Date) => {
-    const consistency = calculateDailyConsistency(
-      habitId ? habits.filter((h) => h.id === habitId) : habits,
-      habitId ? completions.filter((c) => c.habit_id === habitId) : completions,
-      date
-    );
-    const pct = consistency.consistencyPercent;
-    if (pct === 0) return 0;
-    if (pct <= 25) return 1;
-    if (pct <= 50) return 2;
-    if (pct <= 75) return 3;
-    if (pct < 100) return 4;
-    return 5;
-  };
+  const days = useMemo(
+    () => enumerateDays(dayStats.start, addDays(dayStats.start, TOTAL_DAYS - 1)),
+    [dayStats.start],
+  );
 
-  const handleDayClick = (date: Date) => {
-    const consistency = calculateDailyConsistency(
-      habitId ? habits.filter((h) => h.id === habitId) : habits,
-      habitId ? completions.filter((c) => c.habit_id === habitId) : completions,
-      date
-    );
-    if (onDayClick) onDayClick(date, consistency);
-  };
-
-  // Month labels for top row
   const monthLabels = useMemo(() => {
-    const labels = new Map<string, string>();
-    for (const day of days) {
-      const month = day.date.toLocaleDateString('en-US', { month: 'short' });
-      const weekOfYear = Math.floor(day.date.getTime() / (1000 * 60 * 60 * 24 * 7));
-      const key = weekOfYear.toString();
-      if (!labels.has(key)) labels.set(key, month);
+    const labels: { column: number; label: string }[] = [];
+    for (let week = 0; week < WEEK_COUNT; week += 1) {
+      for (let weekday = 0; weekday < 7; weekday += 1) {
+        const key = addDays(dayStats.start, week * 7 + weekday);
+        if (key.endsWith('-01')) {
+          labels.push({ column: week + 1, label: formatDateKey(key, { month: 'short' }) });
+          break;
+        }
+      }
     }
-    return Array.from(labels.entries()).map(([k, v]) => ({ week: Number(k), label: v }));
-  }, [days]);
+    return labels;
+  }, [dayStats.start]);
+
+  const moveFocus = useCallback(
+    (delta: number) => {
+      setFocusIndex((current) => {
+        const next = Math.min(days.length - 1, Math.max(0, current + delta));
+        const button = gridRef.current?.querySelector<HTMLButtonElement>(`[data-day-index="${next}"]`);
+        button?.focus();
+        return next;
+      });
+    },
+    [days.length],
+  );
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    switch (event.key) {
+      case 'ArrowLeft':
+        event.preventDefault();
+        moveFocus(-7);
+        break;
+      case 'ArrowRight':
+        event.preventDefault();
+        moveFocus(7);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        moveFocus(-1);
+        break;
+      case 'ArrowDown':
+        event.preventDefault();
+        moveFocus(1);
+        break;
+      case 'Home':
+        event.preventDefault();
+        moveFocus(-focusIndex);
+        break;
+      case 'End':
+        event.preventDefault();
+        moveFocus(days.length - 1 - focusIndex);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const active = activeDay ? dayStats.stats.get(activeDay) : undefined;
 
   return (
-    <div className="w-full overflow-x-auto pb-2" style={{ scrollbarWidth: 'thin' }}>
-      <div className="relative" style={{ minWidth: '700px', height }}>
-        {/* Month labels */}
-        <div className="flex pl-8 mb-1 text-[10px] font-bold text-text-tertiary tracking-wider">
-          {monthLabels.map((m) => (
-            <div key={m.week} className="flex-shrink-0 w-3 mx-[1px] text-center">{m.label}</div>
-          ))}
-        </div>
-
-        {/* Main grid */}
-        <div className="flex gap-1">
-          {/* Weekday labels */}
-          <div className="flex flex-col justify-between text-[10px] text-text-tertiary font-medium py-0.5 mr-1 leading-tight">
-            {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d) => (
-              <div key={d} className="h-[14px] flex items-center justify-center">{d}</div>
-            ))}
+    <div className="w-full">
+      <div className="w-full overflow-x-auto pb-2" style={{ scrollbarWidth: 'thin' }}>
+        <div className="min-w-[720px]">
+          {/* Month labels aligned to week columns */}
+          <div className="mb-1 flex pl-6 text-[10px] font-bold tracking-wider text-text-tertiary">
+            <div
+              className="grid flex-1 gap-[3px]"
+              style={{ gridTemplateColumns: `repeat(${WEEK_COUNT}, minmax(0, 1fr))` }}
+              aria-hidden
+            >
+              {Array.from({ length: WEEK_COUNT }, (_, week) => {
+                const label = monthLabels.find((entry) => entry.column === week + 1);
+                return (
+                  <div key={week} className="w-3 text-left">
+                    {label ? label.label : ''}
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Heatmap grid */}
-          <div className="grid grid-cols-[repeat(53,minmax(0,1fr))] gap-[3px]">
-            {days.map((day, i) => {
-              const level = getLevel(day.date);
-              const colorClass = LEVEL_COLORS[level];
-              return (
-                <button
-                  key={i}
-                  className={`w-3 h-3 rounded-[2px] ${colorClass} transition-all duration-200 hover:ring-2 hover:ring-offset-1 hover:ring-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-500`}
-                  onMouseEnter={() => {
-                    setHoveredDay(day.date);
-                    setHoveredConsistency(calculateDailyConsistency(
-                      habitId ? habits.filter((h) => h.id === habitId) : habits,
-                      habitId ? completions.filter((c) => c.habit_id === habitId) : completions,
-                      day.date
-                    ));
-                  }}
-                  onMouseLeave={() => { setHoveredDay(null); setHoveredConsistency(null); }}
-                  onClick={() => handleDayClick(day.date)}
-                  aria-label={`${day.display} — ${level > 0 ? Math.round(level * 20) : 0}% consistency`}
-                  title={`${day.display}`}
-                />
-              );
-            })}
-          </div>
-        </div>
+          <div className="flex gap-1">
+            <div className="flex flex-col justify-between py-0.5 text-[10px] font-medium leading-tight text-text-tertiary" aria-hidden>
+              {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((day, i) => (
+                <div key={`${day}-${i}`} className="flex h-[14px] w-4 items-center justify-center">
+                  {day}
+                </div>
+              ))}
+            </div>
 
-        {/* Legend */}
-        <div className="flex items-center gap-2 mt-3 text-[10px] text-text-tertiary pl-8">
-          <span>Less</span>
-          {LEVEL_COLORS.map((cls, i) => (
-            <span key={i} className={`w-3 h-3 rounded-[2px] ${cls}`} />
-          ))}
-          <span>More</span>
+            <div
+              ref={gridRef}
+              role="grid"
+              aria-label="Yearly habit consistency"
+              onKeyDown={handleKeyDown}
+              className="grid flex-1 gap-[3px]"
+              style={{
+                gridTemplateColumns: `repeat(${WEEK_COUNT}, minmax(0, 1fr))`,
+                gridTemplateRows: 'repeat(7, 14px)',
+                gridAutoFlow: 'column',
+              }}
+            >
+              {days.map((day, dayIndex) => {
+                const stats = dayStats.stats.get(day);
+                const isFuture = day > today;
+                const level = isFuture ? -1 : levelForPercent(stats?.percent ?? 0);
+                const isFocused = dayIndex === focusIndex;
+                const label = `${formatLongDate(day)} — ${
+                  isFuture
+                    ? 'upcoming'
+                    : stats && stats.scheduled > 0
+                      ? `${stats.completed}/${stats.scheduled} habits, ${Math.round(stats.percent)}% consistency`
+                      : 'nothing scheduled'
+                }`;
+
+                return (
+                  <button
+                    key={day}
+                    type="button"
+                    role="gridcell"
+                    data-day-index={dayIndex}
+                    tabIndex={isFocused ? 0 : -1}
+                    aria-label={label}
+                    title={formatDateKey(day, { month: 'short', day: 'numeric' })}
+                    onFocus={() => {
+                      setFocusIndex(dayIndex);
+                      setActiveDay(day);
+                    }}
+                    onMouseEnter={() => setActiveDay(day)}
+                    onMouseLeave={() => setActiveDay(null)}
+                    onClick={() => {
+                      setActiveDay(day);
+                      onSelectDay?.(day);
+                    }}
+                    className={`h-3.5 w-full rounded-[2px] transition-all duration-200 hover:ring-2 hover:ring-emerald-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                      isFuture ? 'bg-stone-100 dark:bg-stone-900' : LEVEL_CLASSES[level]
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* Tooltip */}
-      {hoveredDay && hoveredConsistency && (
-        <div className="fixed z-50 bg-text-primary text-white text-xs rounded-lg px-3 py-2 shadow-xl pointer-events-none" style={{ left: '50%', bottom: '10%' }}>
-          <p className="font-bold mb-0.5">{hoveredDay.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}</p>
-          <p className="text-[10px] opacity-90">{hoveredConsistency.completedCount} / {hoveredConsistency.scheduledCount} habits</p>
-          <p className="text-[10px] opacity-90">{Math.round(hoveredConsistency.consistencyPercent)}% consistency</p>
-          <p className="text-[10px] opacity-90">+{hoveredConsistency.xpEarned} XP</p>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-text-tertiary">
+        <div className="flex items-center gap-2">
+          <span>Less</span>
+          {LEVEL_CLASSES.map((className) => (
+            <span key={className} className={`h-3 w-3 rounded-[2px] ${className}`} aria-hidden />
+          ))}
+          <span>More</span>
         </div>
-      )}
+        <p aria-live="polite" className="min-h-[1.25rem]">
+          {activeDay
+            ? `${formatDateKey(activeDay, { weekday: 'short', month: 'short', day: 'numeric' })}: ${
+                active ? `${active.completed}/${active.scheduled} completed · ${Math.round(active.percent)}%` : 'no data'
+              }`
+            : 'Use arrow keys to move between days.'}
+        </p>
+      </div>
     </div>
   );
 }

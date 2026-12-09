@@ -1,53 +1,91 @@
-import { CheckCircle2, Target } from 'lucide-react';
-import { useState } from 'react';
-import { completeHabit } from '../lib/completions';
-import { supabase } from '../lib/supabase';
+import { useEffect, useState } from 'react';
+import { CheckCircle2, Flame, Minus, RotateCcw, Target } from 'lucide-react';
+import { completeHabit, nextCompletionValue, uncompleteHabit } from '../lib/completions';
 import { Button } from './ui/Button';
-import type { HabitType, HabitCompletion } from '../types';
+import { Tooltip } from './ui/Tooltip';
+import { scheduleLabel, weeklyTarget } from '../lib/schedule';
+import { relativeDayLabel, type DateKey } from '../lib/dates';
+import { useAuth } from '../context/AuthContext';
+import type { Habit, HabitCompletion } from '../types';
 
 interface HabitCardProps {
-  habit: HabitType;
-  todayCompletion?: HabitCompletion;
-  onUpdated: () => void;
+  habit: Habit;
+  /** Completion for `date`, if any. */
+  completion?: HabitCompletion;
+  date?: DateKey;
+  streak?: number;
+  streakUnit?: 'day' | 'week';
+  weeklyCompleted?: number;
+  onChanged: () => void | Promise<void>;
+  onUnlocked?: (keys: string[]) => void;
 }
 
-export function HabitCard({ habit, todayCompletion, onUpdated }: HabitCardProps) {
-  const [valueInput, setValueInput] = useState(String(todayCompletion?.value || habit.target_value));
-  const [showNumericInput, setShowNumericInput] = useState(false);
-  // Target input handled inline
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState('');
+/**
+ * Daily action card. Target habits accumulate up to their target (the old card
+ * locked itself after the first tap because "any completion" meant done), and
+ * every completion can be undone.
+ */
+export function HabitCard({
+  habit,
+  completion,
+  date,
+  streak,
+  streakUnit = 'day',
+  weeklyCompleted,
+  onChanged,
+  onUnlocked,
+}: HabitCardProps) {
+  const { user, today } = useAuth();
+  const targetDate = date ?? today;
+  const [valueInput, setValueInput] = useState(String(completion?.value ?? habit.target_value ?? 1));
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
-  const handleComplete = async () => {
-    setLoading(true);
-    setMessage('');
-    const { data: s } = await supabase.auth.getSession();
-    if (!s.session) return;
+  useEffect(() => {
+    setValueInput(String(completion?.value ?? habit.target_value ?? 1));
+  }, [completion?.id, completion?.value, habit.target_value]);
 
-    if (habit.habit_type === 'binary') {
-      const res = await completeHabit(habit.id, s.session.user.id, 1);
-      if (res.success) { setMessage('+10 XP · Completed'); onUpdated(); }
-      else setMessage(res.error || 'Already completed');
-    } else if (habit.habit_type === 'numeric') {
-      const res = await completeHabit(habit.id, s.session.user.id, Number(valueInput));
-      if (res.success) { setMessage(`+${habit.base_xp} XP · Completed`); onUpdated(); }
-      else setMessage(res.error || 'Failed');
-    } else if (habit.habit_type === 'target') {
-      const current = todayCompletion?.value || 0;
-      const newVal = Math.min(current + 1, habit.target_value);
-      const res = await completeHabit(habit.id, s.session.user.id, newVal);
-      if (res.success) { setMessage(`Progress: ${newVal}/${habit.target_value}`); onUpdated(); }
-      else setMessage(res.error || 'Failed');
-    } else if (habit.habit_type === 'avoidance') {
-      const res = await completeHabit(habit.id, s.session.user.id, 1, 'Maintained');
-      if (res.success) { setMessage('+10 XP · Success'); onUpdated(); }
-      else setMessage(res.error || 'Failed');
+  const target = Math.max(1, habit.target_value || 1);
+  const currentValue = completion?.value ?? 0;
+  const progress = Math.min(100, Math.round((currentValue / target) * 100));
+  const isTargetReached = habit.habit_type === 'target' && currentValue >= target;
+  const isDone =
+    Boolean(completion) && (habit.habit_type !== 'target' || isTargetReached);
+  const isPastDay = targetDate < today;
+
+  const run = async (value?: number) => {
+    if (!user) return;
+    setBusy(true);
+    setMessage(null);
+    const result = await completeHabit({ habit, userId: user.id, date: targetDate, value });
+    if (result.ok) {
+      const next = result.completion?.value ?? currentValue;
+      setMessage({
+        tone: 'success',
+        text: habit.habit_type === 'target' ? `Logged ${next}/${target} · +${habit.base_xp} XP` : `Completed · +${habit.base_xp} XP`,
+      });
+      if (result.unlocked?.length) onUnlocked?.(result.unlocked);
+      await onChanged();
+    } else {
+      setMessage({ tone: 'error', text: result.error ?? 'Could not save that completion' });
     }
-    setLoading(false);
+    setBusy(false);
   };
 
-  const isCompleted = !!todayCompletion;
-  const progress = todayCompletion ? (todayCompletion.value / habit.target_value) * 100 : 0;
+  const undo = async () => {
+    setBusy(true);
+    setMessage(null);
+    const result = await uncompleteHabit(habit.id, targetDate);
+    if (result.ok) {
+      setMessage({ tone: 'success', text: 'Completion removed' });
+      await onChanged();
+    } else {
+      setMessage({ tone: 'error', text: result.error ?? 'Could not undo' });
+    }
+    setBusy(false);
+  };
+
+  const preview = nextCompletionValue(habit, completion, Number(valueInput));
 
   return (
     <div className="bg-surface border border-subtle rounded-2xl p-5 shadow-sm hover:shadow-md transition-all">
@@ -55,72 +93,131 @@ export function HabitCard({ habit, todayCompletion, onUpdated }: HabitCardProps)
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-1">
             <h3 className="text-base font-extrabold text-text-primary truncate">{habit.name}</h3>
-            <span className="text-xs font-medium text-text-tertiary">{habit.habit_type}</span>
+            <span className="text-[11px] font-medium uppercase tracking-wide text-text-tertiary">{habit.habit_type}</span>
           </div>
-          <p className="text-xs text-text-secondary">{habit.schedule_type}</p>
+          <p className="text-xs text-text-secondary">
+            {scheduleLabel(habit)}
+            {date && date !== today ? ` · ${relativeDayLabel(targetDate, today)}` : ''}
+          </p>
         </div>
-        <div className="flex items-center gap-2">
-          {isCompleted && <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600"><CheckCircle2 size={14} /> Done</span>}
+        <div className="flex items-center gap-2 shrink-0">
+          {typeof streak === 'number' && streak > 0 && (
+            <Tooltip content={`Current streak: ${streak} ${streakUnit}${streak === 1 ? '' : 's'}`}>
+              <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600">
+                <Flame size={14} aria-hidden /> {streak}
+              </span>
+            </Tooltip>
+          )}
+          {isDone && (
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600">
+              <CheckCircle2 size={14} aria-hidden /> Done
+            </span>
+          )}
         </div>
       </div>
 
-      {/* Numeric / Target progress */}
       {(habit.habit_type === 'numeric' || habit.habit_type === 'target') && (
         <div className="mb-4">
           <div className="flex items-center justify-between text-xs text-text-secondary mb-1">
-            <span>{todayCompletion ? `${todayCompletion.value} / ${habit.target_value}` : `0 / ${habit.target_value}`}</span>
-            <span>{Math.round(progress)}%</span>
+            <span>
+              {currentValue} / {target} {habit.target_unit}
+            </span>
+            <span>{progress}%</span>
           </div>
-          <div className="h-2 rounded-full bg-surface-subtle overflow-hidden">
-            <div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600 transition-all duration-500" style={{ width: `${Math.min(progress, 100)}%` }} />
+          <div
+            className="h-2 rounded-full bg-surface-subtle overflow-hidden"
+            role="progressbar"
+            aria-valuenow={progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`${habit.name} progress today`}
+          >
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600 transition-all duration-500"
+              style={{ width: `${progress}%` }}
+            />
           </div>
         </div>
       )}
 
-      {/* Binary / Avoidance status */}
-      {(habit.habit_type === 'binary' || habit.habit_type === 'avoidance') && (
-        <div className="mb-4">
-          <p className="text-sm text-text-secondary">{habit.habit_type === 'binary' ? 'Done / Not done' : 'Maintained / Not maintained'}</p>
-          <div className="flex items-center gap-2 mt-2">
-            <span className={`w-2.5 h-2.5 rounded-full ${isCompleted ? 'bg-emerald-500' : 'bg-text-tertiary/40'}`} />
-            <span className="text-xs font-medium text-text-secondary">{isCompleted ? 'Completed today' : 'Not completed'}</span>
-          </div>
-        </div>
+      {habit.schedule_type === 'weekly' && typeof weeklyCompleted === 'number' && (
+        <p className="mb-3 text-xs text-text-secondary">
+          This week: {Math.min(weeklyCompleted, weeklyTarget(habit))}/{weeklyTarget(habit)} sessions
+        </p>
       )}
 
-      {/* Quick actions */}
       <div className="flex items-center gap-2">
-        {!isCompleted ? (
+        {isPastDay ? (
+          <div className="flex-1 text-center py-2 text-sm font-semibold text-text-tertiary">
+            {completion ? 'Completed' : 'Not completed'}
+          </div>
+        ) : isDone ? (
+          <Button variant="outline" size="sm" onClick={undo} disabled={busy} className="flex-1 gap-1.5">
+            <RotateCcw size={14} aria-hidden /> Undo
+          </Button>
+        ) : (
           <>
-            {habit.habit_type === 'numeric' && !showNumericInput && (
-              <Button variant="primary" size="sm" onClick={() => setShowNumericInput(true)} className="flex-1">Complete</Button>
-            )}
-            {showNumericInput && (
-              <div className="flex items-center gap-2 flex-1">
-                <input type="number" value={valueInput} onChange={(e) => setValueInput(e.target.value)} className="w-16 rounded-md border border-subtle bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20" />
-                <Button variant="primary" size="sm" onClick={handleComplete} disabled={loading}>{loading ? '...' : 'Save'}</Button>
-                <Button variant="outline" size="sm" onClick={() => setShowNumericInput(false)}>Cancel</Button>
+            {habit.habit_type === 'numeric' && (
+              <div className="flex flex-1 items-center gap-2">
+                <label className="sr-only" htmlFor={`habit-value-${habit.id}`}>
+                  {habit.name} value({habit.target_unit})
+                </label>
+                <input
+                  id={`habit-value-${habit.id}`}
+                  type="number"
+                  min="0"
+                  step="any"
+                  inputMode="decimal"
+                  value={valueInput}
+                  onChange={(event) => setValueInput(event.target.value)}
+                  className="w-20 rounded-md border border-subtle bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => run(preview.value)}
+                  disabled={busy || Boolean(preview.error)}
+                >
+                  {completion ? 'Update' : 'Save'}
+                </Button>
               </div>
             )}
 
             {habit.habit_type === 'target' && (
-              <Button variant="primary" size="sm" onClick={handleComplete} disabled={loading} className="flex-1 gap-1">+1 <Target size={14} /></Button>
+              <Button variant="primary" size="sm" onClick={() => run()} disabled={busy} className="flex-1 gap-1">
+                <Target size={14} aria-hidden /> {completion ? `+1 (${currentValue}/${target})` : 'Log first'}
+              </Button>
             )}
 
             {habit.habit_type === 'binary' && (
-              <Button variant="primary" size="sm" onClick={handleComplete} disabled={loading} className="flex-1">Complete</Button>
+              <Button variant="primary" size="sm" onClick={() => run()} disabled={busy} className="flex-1">
+                Complete
+              </Button>
             )}
 
             {habit.habit_type === 'avoidance' && (
-              <Button variant="primary" size="sm" onClick={handleComplete} disabled={loading} className="flex-1">Maintained</Button>
+              <Button variant="primary" size="sm" onClick={() => run()} disabled={busy} className="flex-1">
+                Stayed on track
+              </Button>
+            )}
+
+            {completion && habit.habit_type !== 'numeric' && (
+              <Button variant="ghost" size="sm" onClick={undo} disabled={busy} aria-label={`Undo ${habit.name}`}>
+                <Minus size={14} aria-hidden />
+              </Button>
             )}
           </>
-        ) : (
-          <div className="w-full text-center py-2 text-sm font-bold text-emerald-600">Completed today</div>
         )}
       </div>
 
-      {message && <p className="mt-2 text-xs font-medium text-text-secondary">{message}</p>}
+      <p
+        aria-live="polite"
+        className={`mt-2 min-h-[1rem] text-xs font-medium ${
+          message?.tone === 'error' ? 'text-red-600 dark:text-red-400' : 'text-text-secondary'
+        }`}
+      >
+        {message?.text ?? (preview.error ?? '')}
+      </p>
     </div>
   );
 }

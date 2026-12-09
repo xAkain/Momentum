@@ -1,292 +1,410 @@
-import { useState, useEffect } from 'react';
-import { Target, Plus, Trash2, Archive, Pencil } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Archive, Pencil, Plus, Target, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/layout/AppShell';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
+import { useAuth } from '../context/AuthContext';
+import { useHabitData } from '../hooks/useHabitData';
+import { supabase } from '../lib/supabase';
+import { addDays } from '../lib/dates';
+import { computeGoalProgress, GOAL_WINDOW_DAYS } from '../lib/goals';
+import type { Goal } from '../types';
 
-import type { HabitType, Goal } from '../types';
+interface GoalFormState {
+  id: string | null;
+  title: string;
+  description: string;
+  targetDate: string;
+  habitIds: string[];
+}
+
+const emptyForm: GoalFormState = { id: null, title: '', description: '', targetDate: '', habitIds: [] };
 
 export function GoalsPage() {
-  const [goals, setGoals] = useState<(Goal & { linkedHabits?: HabitType[]; progress?: number })[]>([]);
-  const [habits, setHabits] = useState<HabitType[]>([]);
-  const [showForm, setShowForm] = useState(false);
-  const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [targetDate, setTargetDate] = useState('');
-  const [linkedHabitIds, setLinkedHabitIds] = useState<string[]>([]);
+  const { user, today } = useAuth();
+  const { habits, index, loading: habitsLoading, error: habitsError } = useHabitData({ rangeDays: 371, activeOnly: true });
+
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [links, setLinks] = useState<Map<string, string[]>>(new Map());
   const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState<GoalFormState>(emptyForm);
+  const [showForm, setShowForm] = useState(false);
 
-  const loadGoals = async () => {
-    const { data: session } = await supabase.auth.getSession();
-    if (!session.session) return;
-    const userId = session.session.user.id;
+  const loadGoals = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    setError(null);
+    const { data: goalRows, error: goalsError } = await supabase
+      .from('goals')
+      .select('*')
+      .eq('user_id', user.id)
+      .eq('is_active', true)
+      .order('created_at', { ascending: false });
 
-    const { data: goalsData } = await supabase.from('goals').select('*').eq('user_id', userId).eq('is_active', true).order('created_at', { ascending: false });
-    const { data: habitsData } = await supabase.from('habits').select('*').eq('user_id', userId).eq('is_active', true);
-    setHabits(habitsData || []);
-
-    const goalsWithData = [];
-    for (const g of goalsData || []) {
-      const { data: goalHabitsData } = await supabase.from('goal_habits').select('habit_id').eq('goal_id', g.id);
-      const linkedIds = goalHabitsData?.map((gh) => gh.habit_id) || [];
-      const linkedHabits = (habitsData || []).filter((h) => linkedIds.includes(h.id));
-      goalsWithData.push({ ...g, linkedHabits, progress: 0, linkedHabitIds: linkedIds });
+    if (goalsError) {
+      setError(goalsError.message);
+      setLoading(false);
+      return;
     }
-    setGoals(goalsWithData);
-    setLoading(false);
-  };
 
-  useEffect(() => {
-    loadGoals();
-  }, []);
-
-  // Calculate progress transparently: average consistency rate of linked habits over last 30 days
-  const calculateProgress = async (_goal: any, linkedHabits: HabitType[]) => {
-    const { data: session } = await supabase.auth.getSession();
-    if (!session.session || linkedHabits.length === 0) return 0;
-    const userId = session.session.user.id;
-    const now = new Date();
-    const thirtyDaysAgo = new Date(now);
-    thirtyDaysAgo.setDate(now.getDate() - 30);
-    const { data: completions } = await supabase.from('habit_completions').select('habit_id, completed_at').eq('user_id', userId).gte('completed_at', thirtyDaysAgo.toISOString());
-    const comps = completions || [];
-
-    let totalConsistency = 0;
-    let count = 0;
-    for (const h of linkedHabits) {
-      const habitComps = comps.filter((c) => c.habit_id === h.id);
-      // Consistency = completed scheduled days / total scheduled days in period
-      const daysInRange = 30;
-      const daysPerWeek = h.schedule_type === 'weekly' ? (h.times_per_week || 1) : (h.schedule_type === 'daily' ? 7 : (h.schedule_type === 'weekdays' ? 5 : 7));
-      const scheduledDays = Math.round(daysInRange * (daysPerWeek / 7));
-      const completedDays = habitComps.length;
-      const rate = scheduledDays > 0 ? Math.round((completedDays / scheduledDays) * 100) : 0;
-      totalConsistency += Math.max(0, Math.min(100, rate));
-      count++;
-    }
-    return count > 0 ? Math.round(totalConsistency / count) : 0;
-  };
-
-  useEffect(() => {
-    const updateProgress = async () => {
-      for (const g of goals) {
-        if (g.linkedHabits && g.linkedHabits.length > 0) {
-          const prog = await calculateProgress(g, g.linkedHabits || []);
-          setGoals((prev) => prev.map((goalItem) => goalItem.id === g.id ? { ...goalItem, progress: prog } : goalItem));
-        }
+    const rows = (goalRows ?? []) as Goal[];
+    let linkMap = new Map<string, string[]>();
+    if (rows.length > 0) {
+      const { data: linkRows, error: linkError } = await supabase
+        .from('goal_habits')
+        .select('goal_id, habit_id')
+        .in('goal_id', rows.map((goal) => goal.id));
+      if (linkError) setError(linkError.message);
+      linkMap = new Map();
+      for (const link of linkRows ?? []) {
+        const list = linkMap.get(link.goal_id) ?? [];
+        list.push(link.habit_id);
+        linkMap.set(link.goal_id, list);
       }
+    }
+
+    setGoals(rows);
+    setLinks(linkMap);
+    setLoading(false);
+  }, [user]);
+
+  useEffect(() => {
+    void loadGoals();
+  }, [loadGoals]);
+
+  const windowFrom = addDays(today, -(GOAL_WINDOW_DAYS - 1));
+
+  const cards = useMemo(
+    () =>
+      goals.map((goal) => {
+        const linkedIds = links.get(goal.id) ?? [];
+        return { goal, linkedIds, ...computeGoalProgress(habits, linkedIds, index, windowFrom, today) };
+      }),
+    [goals, links, habits, index, windowFrom, today],
+  );
+
+  const openCreate = () => {
+    setForm(emptyForm);
+    setShowForm(true);
+  };
+
+  const openEdit = (goal: Goal, linkedIds: string[]) => {
+    setForm({
+      id: goal.id,
+      title: goal.title,
+      description: goal.description ?? '',
+      targetDate: goal.target_date ?? '',
+      habitIds: linkedIds,
+    });
+    setShowForm(true);
+  };
+
+  const toggleHabit = (habitId: string) => {
+    setForm((current) => ({
+      ...current,
+      habitIds: current.habitIds.includes(habitId)
+        ? current.habitIds.filter((id) => id !== habitId)
+        : [...current.habitIds, habitId],
+    }));
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!user) return;
+    const title = form.title.trim();
+    if (!title) {
+      setError('Give the goal a title.');
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+
+    let goalId = form.id;
+    const payload = {
+      title,
+      description: form.description.trim() || null,
+      target_date: form.targetDate || null,
     };
-    if (goals.length > 0) updateProgress();
-  }, [goals.length]);
 
-  const handleCreateOrEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const { data: session } = await supabase.auth.getSession();
-    if (!session.session) return;
-    const userId = session.session.user.id;
-
-    if (editingGoalId) {
-      await supabase.from('goals').update({ title, description, target_date: targetDate || null }).eq('id', editingGoalId);
-      await supabase.from('goal_habits').delete().eq('goal_id', editingGoalId);
+    if (goalId) {
+      const { error: updateError } = await supabase.from('goals').update(payload).eq('id', goalId);
+      if (updateError) {
+        setError(updateError.message);
+        setSaving(false);
+        return;
+      }
+      const { error: clearError } = await supabase.from('goal_habits').delete().eq('goal_id', goalId);
+      if (clearError) {
+        setError(clearError.message);
+        setSaving(false);
+        return;
+      }
     } else {
-      const { data: newGoal } = await supabase.from('goals').insert({ user_id: userId, title, description, target_date: targetDate || null, is_active: true }).select().single();
-      if (newGoal) {
-        // Refresh to get new goal id properly
-        await loadGoals();
-        setShowForm(false);
-        setTitle('');
-        setDescription('');
-        setTargetDate('');
+      const { data, error: insertError } = await supabase
+        .from('goals')
+        .insert({ ...payload, user_id: user.id, is_active: true })
+        .select()
+        .single();
+      if (insertError || !data) {
+        setError(insertError?.message ?? 'Could not create goal');
+        setSaving(false);
+        return;
+      }
+      goalId = (data as Goal).id;
+    }
+
+    // Linked habits are saved for both create and edit (the old flow returned
+    // early on create, so new goals never had any links).
+    if (form.habitIds.length > 0) {
+      const { error: linkError } = await supabase
+        .from('goal_habits')
+        .insert(form.habitIds.map((habitId) => ({ goal_id: goalId, habit_id: habitId })));
+      if (linkError) {
+        setError(linkError.message);
+        setSaving(false);
         return;
       }
     }
 
-    // Insert linked habits
-    if (editingGoalId) {
-      for (const hid of linkedHabitIds) {
-        await supabase.from('goal_habits').insert({ goal_id: editingGoalId, habit_id: hid });
-      }
-    }
-
-    await loadGoals();
-    setTitle('');
-    setDescription('');
-    setTargetDate('');
-    setLinkedHabitIds([]);
-    setEditingGoalId(null);
+    setSaving(false);
     setShowForm(false);
-  };
-
-  const handleDelete = async (id: string) => {
-    await supabase.from('goals').update({ is_active: false }).eq('id', id);
+    setForm(emptyForm);
     await loadGoals();
   };
 
-  const handleArchive = async (id: string) => {
-    await supabase.from('goals').update({ is_active: false }).eq('id', id);
-    await loadGoals();
+  const archiveGoal = async (goalId: string) => {
+    const { error: archiveError } = await supabase.from('goals').update({ is_active: false }).eq('id', goalId);
+    if (archiveError) setError(archiveError.message);
+    else await loadGoals();
   };
 
-  const openEdit = (goal: any) => {
-    setEditingGoalId(goal.id);
-    setTitle(goal.title);
-    setDescription(goal.description || '');
-    setTargetDate(goal.target_date || '');
-    setLinkedHabitIds(goal.linkedHabits?.map((h: HabitType) => h.id) || []);
-    setShowForm(true);
+  const deleteGoal = async (goal: Goal) => {
+    if (!window.confirm(`Delete “${goal.title}”? Linked habits are not deleted.`)) return;
+    const { error: deleteError } = await supabase.from('goals').delete().eq('id', goal.id);
+    if (deleteError) setError(deleteError.message);
+    else await loadGoals();
   };
 
-  const toggleLinkedHabit = (habitId: string) => {
-    setLinkedHabitIds((prev) => (prev.includes(habitId) ? prev.filter((id) => id !== habitId) : [...prev, habitId]));
-  };
+  const isLoading = loading || habitsLoading;
+  const banner = error ?? habitsError;
 
   return (
     <AppShell showHeader={false}>
-      <div className="max-w-4xl mx-auto px-4 md:px-0">
-        <div className="flex items-center justify-between mb-6">
-          <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight">Goals</h1>
-          <Button variant="primary" size="sm" className="gap-1.5" onClick={() => { setShowForm(true); setEditingGoalId(null); setTitle(''); setDescription(''); setTargetDate(''); setLinkedHabitIds([]); }}>
-            <Plus size={16} strokeWidth={2.5} /> New Goal
+      <div className="mx-auto max-w-4xl px-4 md:px-0">
+        <div className="mb-6 flex items-center justify-between">
+          <div>
+            <h1 className="text-3xl font-extrabold tracking-tight md:text-4xl">Goals</h1>
+            <p className="mt-1 text-text-secondary">
+              Progress is the average 30-day consistency of the habits linked to each goal.
+            </p>
+          </div>
+          <Button variant="primary" size="sm" className="gap-1.5" onClick={openCreate}>
+            <Plus size={16} strokeWidth={2.5} aria-hidden /> New goal
           </Button>
         </div>
 
-        {errorMsg && (
-          <Card className="mb-6 p-5 bg-red-50 dark:bg-red-900/10 border-red-200 dark:border-red-900">
-            <p className="text-sm font-semibold text-red-600 dark:text-red-300">{errorMsg}</p>
-            <button onClick={() => setErrorMsg('')} className="text-xs text-red-500 hover:underline mt-1">Dismiss</button>
+        {banner && (
+          <Card className="mb-6 border-red-200 bg-red-50 p-4 dark:border-red-900 dark:bg-red-900/10">
+            <p role="alert" className="text-sm font-medium text-red-700 dark:text-red-300">
+              {banner}
+            </p>
+            <button type="button" onClick={() => setError(null)} className="mt-1 text-xs text-red-600 hover:underline">
+              Dismiss
+            </button>
           </Card>
         )}
 
         {showForm && (
           <Card className="mb-6 p-5">
-            <h3 className="text-lg font-extrabold tracking-tight mb-4">{editingGoalId ? 'Edit Goal' : 'New Goal'}</h3>
-            <form onSubmit={handleCreateOrEdit} className="space-y-4">
-              <Input label="Goal Title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Become interview-ready in DSA" required />
-              <Input label="Description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What does success look like?" />
-              <Input label="Target Date" type="date" value={targetDate} onChange={(e) => setTargetDate(e.target.value)} />
+            <h2 className="mb-4 text-lg font-extrabold tracking-tight">{form.id ? 'Edit goal' : 'New goal'}</h2>
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <Input
+                id="goal-title"
+                label="Goal title"
+                value={form.title}
+                onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))}
+                placeholder="Become interview-ready in DSA"
+                required
+              />
+              <Input
+                id="goal-description"
+                label="Description"
+                value={form.description}
+                onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))}
+                placeholder="What does success look like?"
+              />
+              <Input
+                id="goal-target-date"
+                label="Target date"
+                type="date"
+                value={form.targetDate}
+                onChange={(event) => setForm((current) => ({ ...current, targetDate: event.target.value }))}
+              />
 
-              <div className="space-y-2">
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider">Linked Habits (progress calculated from these)</p>
-                <div className="flex flex-wrap gap-2">
-                  {habits.map((h) => (
-                    <button
-                      key={h.id}
-                      type="button"
-                      onClick={() => toggleLinkedHabit(h.id)}
-                      className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors min-h-[44px] ${linkedHabitIds.includes(h.id) ? 'bg-emerald-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'}`}
-                    >
-                      {h.name}
-                    </button>
-                  ))}
-                </div>
-                <p className="text-xs text-text-tertiary">Progress = average consistency rate of linked habits over the last 30 days.</p>
-              </div>
+              <fieldset>
+                <legend className="mb-2 text-xs font-bold uppercase tracking-wider text-text-tertiary">
+                  Linked habits
+                </legend>
+                {habits.length === 0 ? (
+                  <p className="text-sm text-text-secondary">Create a habit first, then link it here.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {habits.map((habit) => {
+                      const selected = form.habitIds.includes(habit.id);
+                      return (
+                        <button
+                          key={habit.id}
+                          type="button"
+                          onClick={() => toggleHabit(habit.id)}
+                          aria-pressed={selected}
+                          className={`min-h-[44px] rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                            selected
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-surface-subtle text-text-secondary hover:text-text-primary'
+                          }`}
+                        >
+                          {habit.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </fieldset>
 
               <div className="flex gap-3 pt-2">
-                <Button variant="outline" onClick={() => { setShowForm(false); setEditingGoalId(null); }} type="button">Cancel</Button>
-                <Button variant="primary" type="submit">{editingGoalId ? 'Update' : 'Create'} Goal</Button>
+                <Button
+                  variant="outline"
+                  type="button"
+                  onClick={() => {
+                    setShowForm(false);
+                    setForm(emptyForm);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button variant="primary" type="submit" disabled={saving}>
+                  {saving ? 'Saving…' : form.id ? 'Update goal' : 'Create goal'}
+                </Button>
               </div>
             </form>
           </Card>
         )}
 
-        {loading ? (
+        {isLoading ? (
           <div className="space-y-4">
-            {[1, 2, 3].map((i) => <div key={i} className="h-48 bg-surface border border-subtle rounded-2xl animate-pulse" />)}
+            {[1, 2].map((key) => (
+              <div key={key} className="h-48 animate-pulse rounded-2xl border border-subtle bg-surface" />
+            ))}
           </div>
+        ) : cards.length === 0 ? (
+          <Card className="p-10 text-center">
+            <Target size={40} className="mx-auto mb-4 text-text-tertiary" aria-hidden />
+            <h2 className="mb-2 text-xl font-extrabold tracking-tight">No goals yet</h2>
+            <p className="mb-4 text-sm text-text-secondary">
+              Create a goal and link the habits that will get you there.
+            </p>
+            <Button variant="primary" onClick={openCreate}>
+              Create goal
+            </Button>
+          </Card>
         ) : (
           <div className="space-y-6">
-            {goals.length === 0 && (
-              <Card className="p-10 text-center">
-                <Target size={40} className="mx-auto text-text-tertiary mb-4" />
-                <h3 className="text-xl font-extrabold tracking-tight mb-2">No goals yet</h3>
-                <p className="text-sm text-text-secondary mb-4">Create your first goal and link the habits that will help you reach it.</p>
-                <Button variant="primary" onClick={() => setShowForm(true)}>Create Goal</Button>
-              </Card>
-            )}
-
-            {goals.map((goal) => (
+            {cards.map(({ goal, linkedIds, progress, habits: linked }) => (
               <Card key={goal.id} className="p-6">
-                <div className="flex items-start gap-4 mb-4">
-                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 flex items-center justify-center shadow-md shadow-indigo-500/20 shrink-0">
-                    <Target size={22} className="text-white" strokeWidth={2.5} />
+                <div className="mb-4 flex items-start gap-4">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 shadow-md shadow-indigo-500/20">
+                    <Target size={22} className="text-white" strokeWidth={2.5} aria-hidden />
                   </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-xl font-extrabold tracking-tight truncate">{goal.title}</h3>
-                      <div className="flex gap-1 shrink-0">
-                        <button onClick={() => openEdit(goal)} className="p-2 rounded-xl hover:bg-surface-subtle text-text-secondary" aria-label="Edit"><Pencil size={16} /></button>
-                        <button onClick={() => handleArchive(goal.id)} className="p-2 rounded-xl hover:bg-surface-subtle text-text-secondary" aria-label="Archive"><Archive size={16} /></button>
-                        <button onClick={() => handleDelete(goal.id)} className="p-2 rounded-xl hover:bg-red-50 text-text-secondary hover:text-red-600" aria-label="Delete"><Trash2 size={16} /></button>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h2 className="truncate text-xl font-extrabold tracking-tight">{goal.title}</h2>
+                      <div className="flex shrink-0 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(goal, linkedIds)}
+                          className="rounded-xl p-2 text-text-secondary hover:bg-surface-subtle"
+                          aria-label={`Edit ${goal.title}`}
+                        >
+                          <Pencil size={16} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => archiveGoal(goal.id)}
+                          className="rounded-xl p-2 text-text-secondary hover:bg-surface-subtle"
+                          aria-label={`Archive ${goal.title}`}
+                        >
+                          <Archive size={16} aria-hidden />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteGoal(goal)}
+                          className="rounded-xl p-2 text-text-secondary hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
+                          aria-label={`Delete ${goal.title}`}
+                        >
+                          <Trash2 size={16} aria-hidden />
+                        </button>
                       </div>
                     </div>
-                    <p className="text-sm text-text-secondary mt-1">{goal.description || 'No description'}</p>
-                    {goal.target_date && <p className="text-xs text-text-tertiary mt-1">Target: {new Date(goal.target_date).toLocaleDateString()}</p>}
-                  </div>
-                </div>
-
-                {/* Progress */}
-                <div className="mb-4">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold text-text-tertiary uppercase tracking-wider">Progress</span>
-                    <span className="text-2xl font-extrabold text-text-primary">{goal.progress ?? 0}%</span>
-                  </div>
-                  <div className="h-3 rounded-full bg-surface-subtle overflow-hidden">
-                    <div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600" style={{ width: `${goal.progress ?? 0}%` }} />
-                  </div>
-                  <p className="text-xs text-text-tertiary mt-1">Formula: average consistency rate of linked habits over last 30 days.</p>
-                </div>
-
-                {/* Milestones */}
-                <div className="flex gap-2 mb-5">
-                  {[25, 50, 75, 100].map((m) => (
-                    <div key={m} className={`flex-1 p-2 rounded-xl text-center border text-xs font-bold ${goal.progress && goal.progress >= m ? 'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300' : 'bg-surface-subtle border-subtle text-text-tertiary'}`}>
-                      {m}%
-                    </div>
-                  ))}
-                </div>
-
-                {/* Associated Habits */}
-                <div className="pt-4 border-t border-subtle">
-                  <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-2">Associated Habits</p>
-                  <div className="flex flex-wrap gap-2">
-                    {(goal.linkedHabits || []).map((h: HabitType) => (
-                      <a
-                        key={h.id}
-                        href={`/habits/${h.id}`}
-                        className="px-3 py-1.5 rounded-full bg-background border border-subtle text-xs font-medium text-text-secondary hover:text-emerald-600 hover:border-emerald-300 transition-colors"
-                      >
-                        {h.name}
-                      </a>
-                    ))}
-                    {(!goal.linkedHabits || goal.linkedHabits.length === 0) && (
-                      <span className="text-xs text-text-tertiary">No habits linked yet.</span>
+                    <p className="mt-1 text-sm text-text-secondary">{goal.description || 'No description'}</p>
+                    {goal.target_date && (
+                      <p className="mt-1 text-xs text-text-tertiary">
+                        Target: {new Date(`${goal.target_date}T00:00:00Z`).toLocaleDateString('en-US', { timeZone: 'UTC' })}
+                      </p>
                     )}
                   </div>
                 </div>
 
-                {/* Recent Progress */}
-                {goal.linkedHabits && goal.linkedHabits.length > 0 && (
-                  <div className="pt-4 border-t border-subtle mt-4">
-                    <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-2">Habit Performance</p>
-                    <div className="space-y-2">
-                      {goal.linkedHabits.map((h: HabitType) => (
-                        <div key={h.id} className="flex items-center gap-3">
-                          <a href={`/habits/${h.id}`} className="text-sm font-medium text-text-primary hover:text-emerald-600 hover:underline truncate max-w-[50%]">{h.name}</a>
-                          <div className="flex-1 h-2 rounded-full bg-surface-subtle overflow-hidden">
-                            <div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600" style={{ width: '60%' }} />
-                          </div>
-                          <span className="text-xs font-bold text-text-tertiary w-8 text-right">—</span>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="text-xs text-text-tertiary mt-2">Link habits to see real-time progress tracking.</p>
+                <div className="mb-4">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider text-text-tertiary">Progress</span>
+                    <span className="text-2xl font-extrabold text-text-primary">{progress}%</span>
                   </div>
-                )}
+                  <div
+                    className="h-3 overflow-hidden rounded-full bg-surface-subtle"
+                    role="progressbar"
+                    aria-valuenow={progress}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`${goal.title} progress`}
+                  >
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600
+                      "
+                      style={{ width: `${progress}%` }}
+                    />
+                  </div>
+                  <p className="mt-1 text-xs text-text-tertiary">Average consistency of linked habits, last 30 days.</p>
+                </div>
+
+                <div className="border-t border-subtle pt-4">
+                  <p className="mb-2 text-xs font-bold uppercase tracking-wider text-text-tertiary">Linked habits</p>
+                  {linked.length === 0 ? (
+                    <p className="text-xs text-text-tertiary">
+                      No habits linked yet — use Edit to connect them.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {linked.map((entry) => (
+                        <li key={entry.habitId} className="flex items-center gap-3">
+                          <span className="max-w-[45%] truncate text-sm font-medium text-text-primary">
+                            {entry.name}
+                          </span>
+                          <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600"
+                              style={{ width: `${entry.rate}%` }}
+                            />
+                          </div>
+                          <span className="w-10 text-right text-xs font-bold text-text-tertiary">{entry.rate}%</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               </Card>
             ))}
           </div>

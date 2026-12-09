@@ -1,188 +1,310 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { ArrowRight, Sparkles, BookOpen, Dumbbell, Briefcase, HeartPulse, Palette, Lightbulb, Zap } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { Link, useNavigate } from 'react-router-dom';
+import { ArrowRight, BookOpen, Dumbbell, Heart, Palette, Sparkles, Target, Brain } from 'lucide-react';
 import { Button } from '../components/ui/Button';
+import { Input } from '../components/ui/Input';
+import { useAuth } from '../context/AuthContext';
+import { supabase } from '../lib/supabase';
+import { detectTimeZone } from '../lib/dates';
+import type { HabitKind, ScheduleKind } from '../types';
 
-const categories = [
-  { name: 'Academics', icon: BookOpen, color: 'bg-indigo-50 text-indigo-600 dark:bg-indigo-900/20 dark:text-indigo-300' },
-  { name: 'Fitness', icon: Dumbbell, color: 'bg-rose-50 text-rose-600 dark:bg-rose-900/20 dark:text-rose-300' },
-  { name: 'Career', icon: Briefcase, color: 'bg-amber-50 text-amber-600 dark:bg-amber-900/20 dark:text-amber-300' },
-  { name: 'Health', icon: HeartPulse, color: 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/20 dark:text-emerald-300' },
-  { name: 'Personal Growth', icon: Lightbulb, color: 'bg-violet-50 text-violet-600 dark:bg-violet-900/20 dark:text-violet-300' },
-  { name: 'Creativity', icon: Palette, color: 'bg-cyan-50 text-cyan-600 dark:bg-cyan-900/20 dark:text-cyan-300' },
-  { name: 'Productivity', icon: Zap, color: 'bg-orange-50 text-orange-600 dark:bg-orange-900/20 dark:text-orange-300' },
+const FOCUS_AREAS = [
+  { name: 'Study', icon: BookOpen, color: 'bg-indigo-100 text-indigo-600 dark:bg-indigo-900/30 dark:text-indigo-300' },
+  { name: 'Fitness', icon: Dumbbell, color: 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300' },
+  { name: 'Health', icon: Heart, color: 'bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-300' },
+  { name: 'Mindfulness', icon: Brain, color: 'bg-violet-100 text-violet-600 dark:bg-violet-900/30 dark:text-violet-300' },
+  { name: 'Creative', icon: Palette, color: 'bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300' },
+  { name: 'Other', icon: Target, color: 'bg-stone-100 text-stone-600 dark:bg-stone-800 dark:text-stone-300' },
 ];
 
+const DIFFICULTY_XP = { Easy: 5, Medium: 10, Hard: 15 } as const;
+
+/**
+ * Three-step first-run setup. Writes the profile timezone (previously hardcoded
+ * to UTC) and surfaces errors instead of silently navigating away.
+ */
 export function OnboardingPage() {
+  const { user, profile, updateProfile, today } = useAuth();
+  const navigate = useNavigate();
+
   const [step, setStep] = useState(1);
-  const [selectedCategory, setSelectedCategory] = useState('Academics');
-  const [habitName, setHabitName] = useState('Study DSA');
-  const [habitType, setHabitType] = useState<'binary' | 'numeric' | 'target' | 'avoidance'>('numeric');
-  const [targetValue, setTargetValue] = useState(2);
-  const [targetUnit, setTargetUnit] = useState('hours');
-  const [frequency, setFrequency] = useState('Every day');
-  const [difficulty, setDifficulty] = useState('Medium');
-  const [done, setDone] = useState(false);
+  const [focusArea, setFocusArea] = useState('Study');
+  const [habitName, setHabitName] = useState('');
+  const [habitType, setHabitType] = useState<HabitKind>('binary');
+  const [targetValue, setTargetValue] = useState(1);
+  const [targetUnit, setTargetUnit] = useState('times');
+  const [schedule, setSchedule] = useState<ScheduleKind>('daily');
+  const [difficulty, setDifficulty] = useState<keyof typeof DIFFICULTY_XP>('Medium');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleFinish = async () => {
-    setDone(true);
-    const { data: session } = await supabase.auth.getSession();
-    const userId = session.session?.user.id;
-    if (!userId) return;
-
-    // Get or create category
-    let categoryId: string | null = null;
-    const { data: catData } = await supabase.from('categories').select('id').eq('user_id', userId).eq('name', selectedCategory).single();
-    if (catData) categoryId = catData.id;
-    else {
-      const { data: newCat } = await supabase.from('categories').insert({ user_id: userId, name: selectedCategory, color_hex: '#10b981', icon_name: 'circle' }).select('id').single();
-      if (newCat) categoryId = newCat.id;
+  const finish = async () => {
+    if (!user) {
+      navigate('/auth', { replace: true });
+      return;
+    }
+    const trimmed = habitName.trim();
+    if (!trimmed) {
+      setError('Give your first habit a name.');
+      setStep(2);
+      return;
     }
 
-    // Create habit
-    await supabase.from('habits').insert({
-      user_id: userId,
-      name: habitName,
-      category_id: categoryId,
+    setSaving(true);
+    setError(null);
+
+    const profileResult = await updateProfile({
+      timezone: detectTimeZone(),
+      display_name: profile?.display_name || user.email?.split('@')[0] || 'Friend',
+    });
+    if (!profileResult.ok) {
+      setError(profileResult.error ?? 'Could not save your profile.');
+      setSaving(false);
+      return;
+    }
+
+    const { data: category, error: categoryError } = await supabase
+      .from('categories')
+      .insert({ user_id: user.id, name: focusArea })
+      .select()
+      .single();
+    if (categoryError) {
+      // A duplicate category name is harmless; continue without it.
+      if (!/duplicate/i.test(categoryError.message)) {
+        setError(categoryError.message);
+        setSaving(false);
+        return;
+      }
+    }
+
+    const { error: habitError } = await supabase.from('habits').insert({
+      user_id: user.id,
+      name: trimmed,
+      category_id: category?.id ?? null,
       habit_type: habitType,
-      schedule_type: 'daily',
-      days_of_week: [0, 1, 2, 3, 4, 5, 6],
-      times_per_week: 7,
-      target_value: targetValue,
-      target_unit: targetUnit,
-      base_xp: difficulty === 'Hard' ? 15 : difficulty === 'Medium' ? 10 : 5,
+      schedule_type: schedule,
+      days_of_week: schedule === 'weekdays' ? [1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6],
+      times_per_week: schedule === 'weekly' ? 3 : 7,
+      target_value: Math.max(1, targetValue),
+      target_unit: targetUnit.trim() || 'times',
+      base_xp: DIFFICULTY_XP[difficulty],
       is_active: true,
       rest_days: [],
       freeze_uses_remaining: 3,
+      start_date: today,
+      icon_name: 'circle',
+      color_hex: '#10b981',
+      sort_order: 0,
     });
+
+    setSaving(false);
+    if (habitError) {
+      setError(habitError.message);
+      return;
+    }
+    navigate('/dashboard', { replace: true });
   };
 
-  if (done) {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center px-4">
-        <div className="text-center max-w-md">
-          <div className="w-20 h-20 rounded-full bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center mx-auto mb-6 shadow-xl shadow-amber-500/20">
-            <Sparkles size={36} className="text-white" strokeWidth={2.5} />
-          </div>
-          <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight mb-3">Your first streak starts today.</h1>
-          <p className="text-text-secondary mb-8 leading-relaxed">Habit created. Momentum activated. Now complete it today to begin your journey.</p>
-          <a href="/dashboard">
-            <Button variant="primary" size="lg" className="gap-2">Go to Dashboard <ArrowRight size={18} /></Button>
-          </a>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="min-h-screen bg-background px-4 py-12 md:py-20 flex items-center justify-center">
+    <div className="flex min-h-screen items-center justify-center bg-background px-4 py-12 md:py-20">
       <div className="w-full max-w-xl">
-        <div className="text-center mb-8">
-          <Link to="/" className="inline-flex items-center gap-2 mb-4">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-emerald-700 flex items-center justify-center shadow-sm">
-              <span className="text-white font-extrabold text-sm tracking-tighter leading-none">M</span>
+        <div className="mb-8 text-center">
+          <Link to="/" className="mb-4 inline-flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-500 to-emerald-700 shadow-sm">
+              <span className="text-sm font-extrabold leading-none tracking-tighter text-white">M</span>
             </div>
             <span className="text-lg font-extrabold tracking-tighter">Momentum</span>
           </Link>
-          <h1 className="text-3xl font-extrabold tracking-tight mb-2">Let's get started</h1>
-          <p className="text-text-secondary">A quick setup to personalize your experience.</p>
+          <h1 className="mb-2 text-3xl font-extrabold tracking-tight">Let's get started</h1>
+          <p className="text-text-secondary">A quick setup to personalise your experience.</p>
         </div>
 
-        <div className="bg-surface border border-subtle rounded-3xl shadow-sm p-6 md:p-8">
-          <div className="flex items-center gap-2 mb-6">
-            {[1, 2, 3].map((s) => (
-              <div key={s} className={`h-1.5 rounded-full flex-1 ${s <= step ? 'bg-emerald-500' : 'bg-surface-subtle'}`} />
+        <div className="rounded-3xl border border-subtle bg-surface p-6 shadow-sm md:p-8">
+          <div className="mb-6 flex items-center gap-2">
+            {[1, 2, 3].map((index) => (
+              <div
+                key={index}
+                className={`h-1.5 flex-1 rounded-full ${index <= step ? 'bg-emerald-500' : 'bg-surface-subtle'}`}
+              />
             ))}
-            <span className="text-xs font-semibold text-text-tertiary ml-2">{step}/3</span>
+            <span className="ml-2 text-xs font-semibold text-text-tertiary">{step}/3</span>
           </div>
+
+          {error && (
+            <p role="alert" className="mb-4 text-sm font-medium text-red-600 dark:text-red-400">
+              {error}
+            </p>
+          )}
 
           {step === 1 && (
             <div>
-              <h2 className="text-xl font-bold tracking-tight mb-2">What do you want to improve?</h2>
-              <p className="text-sm text-text-secondary mb-6">Choose a category that matches your first habit.</p>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {categories.map((cat) => (
-                  <button
-                    key={cat.name}
-                    onClick={() => { setSelectedCategory(cat.name); setStep(2); }}
-                    className={`flex flex-col items-center gap-2.5 p-4 rounded-xl border transition-all ${selectedCategory === cat.name ? 'border-emerald-300 bg-emerald-50/50 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10' : 'border-subtle hover:border-emerald-200 hover:bg-surface-hover'}`}
-                  >
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${cat.color}`}>
-                      <cat.icon size={20} strokeWidth={2} />
-                    </div>
-                    <span className="text-xs font-semibold">{cat.name}</span>
-                  </button>
-                ))}
+              <h2 className="mb-2 text-xl font-bold tracking-tight">What do you want to improve?</h2>
+              <p className="mb-6 text-sm text-text-secondary">Pick a focus area for your first habit.</p>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {FOCUS_AREAS.map((area) => {
+                  const Icon = area.icon;
+                  const selected = focusArea === area.name;
+                  return (
+                    <button
+                      key={area.name}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => {
+                        setFocusArea(area.name);
+                        setStep(2);
+                      }}
+                      className={`flex flex-col items-center gap-2.5 rounded-xl border p-4 transition-all ${
+                        selected
+                          ? 'border-emerald-300 bg-emerald-50/50 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10'
+                          : 'border-subtle hover:border-emerald-200 hover:bg-surface-hover'
+                      }`}
+                    >
+                      <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${area.color}`}>
+                        <Icon size={20} strokeWidth={2} aria-hidden />
+                      </div>
+                      <span className="text-xs font-semibold">{area.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
 
           {step === 2 && (
             <div>
-              <h2 className="text-xl font-bold tracking-tight mb-1">Create your first habit</h2>
-              <p className="text-sm text-text-secondary mb-6">Let's set it up with real parameters.</p>
+              <h2 className="mb-1 text-xl font-bold tracking-tight">Create your first habit</h2>
+              <p className="mb-6 text-sm text-text-secondary">In {focusArea.toLowerCase()} — keep it small and specific.</p>
               <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-1.5">Habit Name</label>
-                  <input type="text" value={habitName} onChange={(e) => setHabitName(e.target.value)} className="w-full rounded-lg border border-subtle bg-background px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500" placeholder="Study DSA" />
-                </div>
+                <Input
+                  id="onboarding-habit-name"
+                  label="Habit name"
+                  value={habitName}
+                  onChange={(event) => setHabitName(event.target.value)}
+                  placeholder="Study DSA for 30 minutes"
+                  required
+                />
                 <div className="grid grid-cols-3 gap-2">
                   {([
-                    { label: 'Numeric', val: 'numeric' as const, desc: 'Hours / Count' },
-                    { label: 'Binary', val: 'binary' as const, desc: 'Done / Not Done' },
-                    { label: 'Target', val: 'target' as const, desc: 'Problems / Pages' },
-                  ]).map((t) => (
-                    <button key={t.label} onClick={() => setHabitType(t.val)} className={`rounded-lg border px-3 py-3 text-sm font-medium transition-all ${habitType === t.val ? 'border-emerald-300 bg-emerald-50 text-emerald-700 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10 dark:text-emerald-300' : 'border-subtle hover:border-emerald-200 bg-background hover:bg-surface-hover'}`}>
-                      <span className="block text-xs font-bold">{t.label}</span>
-                      <span className="block text-[10px] text-text-tertiary">{t.desc}</span>
+                    { value: 'binary', label: 'Binary', description: 'Done / not done' },
+                    { value: 'numeric', label: 'Numeric', description: 'Hours, reps' },
+                    { value: 'target', label: 'Target', description: 'Count up' },
+                  ] as const).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => setHabitType(option.value)}
+                      aria-pressed={habitType === option.value}
+                      className={`rounded-lg border px-3 py-3 text-sm font-medium transition-all ${
+                        habitType === option.value
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10 dark:text-emerald-300'
+                          : 'border-subtle bg-background hover:border-emerald-200'
+                      }`}
+                    >
+                      <span className="block text-xs font-bold">{option.label}</span>
+                      <span className="block text-[10px] text-text-tertiary">{option.description}</span>
                     </button>
                   ))}
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-1.5">Target Value</label>
-                  <input type="number" value={targetValue} onChange={(e) => setTargetValue(Number(e.target.value))} className="w-full rounded-lg border border-subtle bg-background px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500" placeholder="2" />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-1.5">Unit</label>
-                  <input type="text" value={targetUnit} onChange={(e) => setTargetUnit(e.target.value)} className="w-full rounded-lg border border-subtle bg-background px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500" placeholder="hours" />
+                <div className="grid grid-cols-2 gap-3">
+                  <Input
+                    id="onboarding-target"
+                    label="Target value"
+                    type="number"
+                    min={1}
+                    value={String(targetValue)}
+                    onChange={(event) => setTargetValue(Number(event.target.value))}
+                  />
+                  <Input
+                    id="onboarding-unit"
+                    label="Unit"
+                    value={targetUnit}
+                    onChange={(event) => setTargetUnit(event.target.value)}
+                    placeholder="times"
+                  />
                 </div>
               </div>
-              <div className="flex gap-3 mt-6">
-                <Button variant="outline" onClick={() => setStep(1)}>Back</Button>
-                <Button variant="primary" onClick={() => setStep(3)} className="flex-1">Next</Button>
+              <div className="mt-6 flex gap-3">
+                <Button variant="outline" onClick={() => setStep(1)}>
+                  Back
+                </Button>
+                <Button variant="primary" onClick={() => setStep(3)} className="flex-1">
+                  Next
+                </Button>
               </div>
             </div>
           )}
 
           {step === 3 && (
             <div>
-              <h2 className="text-xl font-bold tracking-tight mb-1">Schedule & Difficulty</h2>
-              <p className="text-sm text-text-secondary mb-6">How often and how hard?</p>
+              <h2 className="mb-1 text-xl font-bold tracking-tight">Schedule &amp; difficulty</h2>
+              <p className="mb-6 text-sm text-text-secondary">How often, and how hard?</p>
               <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-2">Frequency</label>
+                <fieldset>
+                  <legend className="mb-2 block text-xs font-semibold text-text-secondary">Frequency</legend>
                   <div className="grid grid-cols-3 gap-2">
-                    {['Every day', 'Weekdays', 'Custom'].map((f) => (
-                      <button key={f} onClick={() => setFrequency(f)} className={`rounded-lg border px-3 py-2.5 text-sm font-medium transition-all ${frequency === f ? 'border-emerald-300 bg-emerald-50 text-emerald-700 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10 dark:text-emerald-300' : 'border-subtle hover:border-emerald-200 bg-background hover:bg-surface-hover'}`}>{f}</button>
+                    {([
+                      { value: 'daily', label: 'Every day' },
+                      { value: 'weekdays', label: 'Weekdays' },
+                      { value: 'weekly', label: '3× / week' },
+                    ] as const).map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setSchedule(option.value)}
+                        aria-pressed={schedule === option.value}
+                        className={`rounded-lg border px-3 py-2.5 text-sm font-medium transition-all ${
+                          schedule === option.value
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 shadow-sm dark:border-emerald-700 dark:bg-emerald-900/10 dark:text-emerald-300'
+                            : 'border-subtle bg-background hover:border-emerald-200'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
                     ))}
                   </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-2">Difficulty</label>
+                </fieldset>
+                <fieldset>
+                  <legend className="mb-2 block text-xs font-semibold text-text-secondary">Difficulty</legend>
                   <div className="grid grid-cols-3 gap-2">
-                    {['Easy', 'Medium', 'Hard'].map((d) => (
-                      <button key={d} onClick={() => setDifficulty(d)} className={`rounded-lg border px-3 py-2.5 text-sm font-medium transition-all ${difficulty === d ? 'border-amber-300 bg-amber-50 text-amber-700 shadow-sm dark:border-amber-700 dark:bg-amber-900/10 dark:text-amber-300' : 'border-subtle hover:border-amber-200 bg-background hover:bg-surface-hover'}`}>{d}</button>
+                    {(Object.keys(DIFFICULTY_XP) as (keyof typeof DIFFICULTY_XP)[]).map((option) => (
+                      <button
+                        key={option}
+                        type="button"
+                        onClick={() => setDifficulty(option)}
+                        aria-pressed={difficulty === option}
+                        className={`rounded-lg border px-3 py-2.5 text-sm font-medium transition-all ${
+                          difficulty === option
+                            ? 'border-amber-300 bg-amber-50 text-amber-700 shadow-sm dark:border-amber-700 dark:bg-amber-900/10 dark:text-amber-300'
+                            : 'border-subtle bg-background hover:border-amber-200'
+                        }`}
+                      >
+                        {option}
+                      </button>
                     ))}
                   </div>
-                </div>
+                </fieldset>
               </div>
-              <div className="flex gap-3 mt-6">
-                <Button variant="outline" onClick={() => setStep(2)}>Back</Button>
-                <Button variant="primary" onClick={handleFinish} className="flex-1 gap-2">Create Habit <ArrowRight size={16} /></Button>
+              <div className="mt-6 flex gap-3">
+                <Button variant="outline" onClick={() => setStep(2)}>
+                  Back
+                </Button>
+                <Button variant="primary" onClick={finish} disabled={saving} className="flex-1 gap-2">
+                  {saving ? 'Creating…' : 'Create habit'} <ArrowRight size={16} aria-hidden />
+                </Button>
               </div>
             </div>
           )}
+        </div>
+
+        <div className="mt-6 flex items-center justify-center gap-2">
+          <Sparkles size={14} className="text-emerald-500" aria-hidden />
+          <button
+            type="button"
+            onClick={() => navigate('/dashboard', { replace: true })}
+            className="text-xs font-medium text-text-tertiary hover:text-text-primary"
+          >
+            Skip for now
+          </button>
         </div>
       </div>
     </div>

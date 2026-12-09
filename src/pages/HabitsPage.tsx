@@ -1,150 +1,287 @@
-import { useState, useEffect, useMemo } from 'react';
-import { Search, Filter, Plus } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Archive, Filter, Flame, Pause, Play, Plus, RotateCcw, Search, Trash2 } from 'lucide-react';
 import { AppShell } from '../components/layout/AppShell';
 import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { HabitForm } from '../components/HabitForm';
-import type { HabitType } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { useHabitData } from '../hooks/useHabitData';
+import { supabase } from '../lib/supabase';
+import { calculateStreak } from '../lib/streaks';
+import { completedDaysFor } from '../lib/completions';
+import { scheduleLabel } from '../lib/schedule';
+import type { Category, Habit } from '../types';
+
+type StatusFilter = 'all' | 'active' | 'paused' | 'archived';
 
 export function HabitsPage() {
-  const [habits, setHabits] = useState<HabitType[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { user, today } = useAuth();
+  const { habits, index, loading, error, reload } = useHabitData({ rangeDays: 371 });
+  const [searchParams, setSearchParams] = useSearchParams();
+
   const [search, setSearch] = useState('');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'paused' | 'archived'>('all');
-  const [filterCategory, setFilterCategory] = useState<string>('');
-  const [categories, setCategories] = useState<any[]>([]);
-  const [showForm, setShowForm] = useState(false);
-  const [editingHabit, setEditingHabit] = useState<HabitType | undefined>(undefined);
+  const [status, setStatus] = useState<StatusFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [editingHabit, setEditingHabit] = useState<Habit | undefined>(undefined);
+  const [formOpen, setFormOpen] = useState(searchParams.get('new') === '1');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
-  const fetchData = async () => {
-    const { data: session } = await supabase.auth.getSession();
-    if (!session.session) return;
-    const { data } = await supabase.from('habits').select('*').eq('user_id', session.session.user.id).order('sort_order', { ascending: true });
-    setHabits(data || []);
-    const { data: cats } = await supabase.from('categories').select('id, name').eq('user_id', session.session.user.id);
-    setCategories(cats || []);
-    setLoading(false);
-  };
+  const [categories, setCategories] = useState<Category[]>([]);
 
-  useEffect(() => { fetchData(); }, []);
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    supabase
+      .from('categories')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('name')
+      .then(({ data }) => {
+        if (active) setCategories((data ?? []) as Category[]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const filtered = useMemo(() => {
-    return habits.filter((h) => {
-      const matchesSearch = h.name.toLowerCase().includes(search.toLowerCase()) || (h.description || '').toLowerCase().includes(search.toLowerCase());
-      const matchesStatus = filterStatus === 'all' || (filterStatus === 'active' && h.is_active && !h.is_paused) || (filterStatus === 'paused' && h.is_paused) || (filterStatus === 'archived' && !h.is_active);
-      const matchesCategory = !filterCategory || h.category_id === filterCategory;
+    const term = search.trim().toLowerCase();
+    return habits.filter((habit) => {
+      const matchesSearch =
+        !term || habit.name.toLowerCase().includes(term) || (habit.description ?? '').toLowerCase().includes(term);
+      const matchesStatus =
+        status === 'all' ||
+        (status === 'active' && habit.is_active && !habit.is_paused) ||
+        (status === 'paused' && habit.is_paused) ||
+        (status === 'archived' && !habit.is_active);
+      const matchesCategory = !categoryFilter || habit.category_id === categoryFilter;
       return matchesSearch && matchesStatus && matchesCategory;
     });
-  }, [habits, search, filterStatus, filterCategory]);
+  }, [habits, search, status, categoryFilter]);
 
-  const grouped = useMemo(() => {
-    const groups: Record<string, HabitType[]> = {};
-    for (const h of filtered) {
-      const catName = categories.find((c) => c.id === h.category_id)?.name || 'Uncategorized';
-      if (!groups[catName]) groups[catName] = [];
-      groups[catName].push(h);
+  const openCreate = () => {
+    setEditingHabit(undefined);
+    setFormOpen(true);
+    if (searchParams.get('new')) {
+      searchParams.delete('new');
+      setSearchParams(searchParams, { replace: true });
     }
-    return groups;
-  }, [filtered, categories]);
-
-  const handleArchive = async (habitId: string) => {
-    await supabase.from('habits').update({ is_active: false }).eq('id', habitId);
-    fetchData();
   };
 
-  const handlePause = async (habitId: string, paused: boolean) => {
-    await supabase.from('habits').update({ is_paused: paused }).eq('id', habitId);
-    fetchData();
+  const updateHabit = async (habit: Habit, patch: Partial<Habit>, errorPrefix: string) => {
+    setBusyId(habit.id);
+    setActionError(null);
+    const { error: updateError } = await supabase.from('habits').update(patch).eq('id', habit.id);
+    if (updateError) setActionError(`${errorPrefix}: ${updateError.message}`);
+    else await reload();
+    setBusyId(null);
+  };
+
+  const removeHabit = async (habit: Habit) => {
+    if (!window.confirm(`Delete “${habit.name}” and all of its completions? This cannot be undone.`)) return;
+    setBusyId(habit.id);
+    setActionError(null);
+    const { error: deleteError } = await supabase.from('habits').delete().eq('id', habit.id);
+    if (deleteError) setActionError(`Could not delete habit: ${deleteError.message}`);
+    else await reload();
+    setBusyId(null);
   };
 
   return (
     <AppShell showHeader={false}>
-      <div className="max-w-4xl mx-auto px-4 md:px-0">
-        <div className="flex items-center justify-between mb-6">
+      <div className="mx-auto max-w-4xl px-4 md:px-0">
+        <div className="mb-6 flex items-center justify-between">
           <div>
-            <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight">Habits</h1>
-            <p className="text-text-secondary mt-1">Create, manage, and track your consistency.</p>
+            <h1 className="text-3xl font-extrabold tracking-tight md:text-4xl">Habits</h1>
+            <p className="mt-1 text-text-secondary">Create, manage and track your consistency.</p>
           </div>
-          <Button variant="primary" size="sm" className="gap-1.5" onClick={() => { setEditingHabit(undefined); setShowForm(true); }}>
-            <Plus size={16} strokeWidth={2.5} /> New
+          <Button variant="primary" size="sm" className="gap-1.5" onClick={openCreate}>
+            <Plus size={16} strokeWidth={2.5} aria-hidden /> New
           </Button>
         </div>
 
-        {/* Search + Filter */}
-        <div className="flex flex-wrap items-center gap-3 mb-6">
-          <div className="relative flex-1 min-w-[240px]">
-            <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary" />
+        {(error || actionError) && (
+          <Card className="mb-6 border-red-200 bg-red-50 p-4 dark:border-red-900 dark:bg-red-900/10">
+            <p role="alert" className="text-sm font-medium text-red-700 dark:text-red-300">
+              {actionError ?? error}
+            </p>
+          </Card>
+        )}
+
+        <div className="mb-6 flex flex-wrap items-center gap-3">
+          <div className="relative min-w-[240px] flex-1">
+            <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary" aria-hidden />
+            <label className="sr-only" htmlFor="habit-search">
+              Search habits
+            </label>
             <input
-              type="text"
+              id="habit-search"
+              type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search habits..."
-              className="w-full rounded-xl border border-subtle bg-background pl-9 pr-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search habits…"
+              className="w-full rounded-xl border border-subtle bg-background py-2.5 pl-9 pr-3 text-sm focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
             />
           </div>
           <div className="flex items-center gap-2">
-            <Filter size={16} className="text-text-tertiary" />
-            {(['all', 'active', 'paused', 'archived'] as const).map((s) => (
-              <button key={s} onClick={() => setFilterStatus(s)} className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${filterStatus === s ? 'bg-emerald-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'}`}>
-                {s}
-              </button>
-            ))}
+            <Filter size={16} className="text-text-tertiary" aria-hidden />
+            <div className="flex gap-1" role="group" aria-label="Filter by status">
+              {(['all', 'active', 'paused', 'archived'] as const).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => setStatus(option)}
+                  aria-pressed={status === option}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition-colors ${
+                    status === option
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-surface-subtle text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  {option}
+                </button>
+              ))}
+            </div>
           </div>
           {categories.length > 0 && (
-            <select value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)} className="rounded-xl border border-subtle bg-background px-3 py-2.5 text-xs font-medium text-text-secondary focus:outline-none focus:ring-2 focus:ring-emerald-500/20">
-              <option value="">All categories</option>
-              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+            <>
+              <label className="sr-only" htmlFor="habit-category-filter">
+                Filter by category
+              </label>
+              <select
+                id="habit-category-filter"
+                value={categoryFilter}
+                onChange={(event) => setCategoryFilter(event.target.value)}
+                className="rounded-xl border border-subtle bg-background px-3 py-2.5 text-xs font-medium text-text-secondary focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+              >
+                <option value="">All categories</option>
+                {categories.map((category) => (
+                  <option key={category.id} value={category.id}>
+                    {category.name}
+                  </option>
+                ))}
+              </select>
+            </>
           )}
         </div>
 
         {loading ? (
-          <div className="grid md:grid-cols-2 gap-4">
-            {[1, 2, 3].map((i) => <div key={i} className="h-32 bg-surface border border-subtle rounded-2xl animate-pulse" />)}
+          <div className="grid gap-4 md:grid-cols-2">
+            {[1, 2, 3].map((key) => (
+              <div key={key} className="h-32 animate-pulse rounded-2xl border border-subtle bg-surface" />
+            ))}
           </div>
         ) : filtered.length === 0 ? (
           <Card padding="lg">
-            <div className="text-center py-10">
-              <h3 className="text-lg font-bold tracking-tight mb-2">No habits found</h3>
-              <p className="text-sm text-text-secondary mb-6">Adjust filters or create a new habit to get started.</p>
-              <Button variant="primary" onClick={() => { setEditingHabit(undefined); setShowForm(true); }}>Create Habit</Button>
+            <div className="py-10 text-center">
+              <h3 className="mb-2 text-lg font-bold tracking-tight">No habits found</h3>
+              <p className="mb-6 text-sm text-text-secondary">Adjust the filters or create a new habit.</p>
+              <Button variant="primary" onClick={openCreate}>
+                Create habit
+              </Button>
             </div>
           </Card>
         ) : (
-          <div className="space-y-8">
-            {Object.entries(grouped).map(([catName, groupHabits]) => (
-              <div key={catName}>
-                <h3 className="text-sm font-extrabold text-text-tertiary uppercase tracking-wider mb-3">{catName}</h3>
-                <div className="grid md:grid-cols-2 gap-3">
-                  {(groupHabits as HabitType[]).map((h) => (
-                    <div key={h.id} className="bg-surface border border-subtle rounded-2xl p-5 shadow-sm hover:shadow-md transition-all">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex-1 min-w-0">
-                          <a href={`/habits/${h.id}`} className="text-base font-bold text-text-primary hover:text-emerald-600 transition-colors truncate block">{h.name}</a>
-                          <p className="text-xs text-text-secondary mt-0.5">{h.habit_type} · Target: {h.target_value} {h.target_unit} · {h.schedule_type}</p>
-                          <div className="flex items-center gap-3 mt-3">
-                            <button onClick={() => { setEditingHabit(h); setShowForm(true); }} className="text-xs font-semibold text-indigo-500 hover:text-indigo-600">Edit</button>
-                            <button onClick={() => handlePause(h.id, !h.is_paused)} className="text-xs font-semibold text-amber-500 hover:text-amber-600">{h.is_paused ? 'Resume' : 'Pause'}</button>
-                            <button onClick={() => handleArchive(h.id)} className="text-xs font-semibold text-text-tertiary hover:text-red-500">Archive</button>
-                          </div>
-                        </div>
-                        <div className="flex flex-col items-end gap-1">
-                          <Badge variant={h.is_paused ? 'warning' : 'success'} className="text-[10px]">{h.is_paused ? 'Paused' : 'Active'}</Badge>
-                          <span className="text-[10px] text-text-tertiary">{h.base_xp} XP</span>
-                        </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {filtered.map((habit) => {
+              const streak = calculateStreak(habit, completedDaysFor(habit.id, index), { today });
+              return (
+                <div key={habit.id} className="rounded-2xl border border-subtle bg-surface p-5 shadow-sm transition-all hover:shadow-md">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <Link
+                        to={`/habits/${habit.id}`}
+                        className="block truncate text-base font-bold text-text-primary transition-colors hover:text-emerald-600"
+                      >
+                        {habit.name}
+                      </Link>
+                      <p className="mt-0.5 text-xs text-text-secondary">
+                        {habit.habit_type} · {scheduleLabel(habit)} · {habit.target_value} {habit.target_unit} ·{' '}
+                        {habit.base_xp} XP
+                      </p>
+                      <p className="mt-2 flex items-center gap-1 text-xs font-semibold text-amber-600">
+                        <Flame size={12} aria-hidden />
+                        {streak.currentStreak} {streak.unit}
+                        {streak.currentStreak === 1 ? '' : 's'} current · {streak.longestStreak} best
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingHabit(habit);
+                            setFormOpen(true);
+                          }}
+                          className="text-xs font-semibold text-indigo-500 hover:text-indigo-600"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateHabit(habit, { is_paused: !habit.is_paused }, 'Could not update habit')
+                          }
+                          disabled={busyId === habit.id}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-amber-600 hover:text-amber-700 disabled:opacity-40"
+                        >
+                          {habit.is_paused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
+                          {habit.is_paused ? 'Resume' : 'Pause'}
+                        </button>
+                        {habit.is_active ? (
+                          <button
+                            type="button"
+                            onClick={() => updateHabit(habit, { is_active: false }, 'Could not archive habit')}
+                            disabled={busyId === habit.id}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-text-tertiary hover:text-red-500 disabled:opacity-40"
+                          >
+                            <Archive size={12} aria-hidden /> Archive
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => updateHabit(habit, { is_active: true }, 'Could not restore habit')}
+                            disabled={busyId === habit.id}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:text-emerald-700 disabled:opacity-40"
+                          >
+                            <RotateCcw size={12} aria-hidden /> Restore
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => removeHabit(habit)}
+                          disabled={busyId === habit.id}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-text-tertiary hover:text-red-600 disabled:opacity-40"
+                        >
+                          <Trash2 size={12} aria-hidden /> Delete
+                        </button>
                       </div>
                     </div>
-                  ))}
+                    <Badge variant={!habit.is_active ? 'default' : habit.is_paused ? 'warning' : 'success'}>
+                      {!habit.is_active ? 'Archived' : habit.is_paused ? 'Paused' : 'Active'}
+                    </Badge>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
 
-      <HabitForm open={showForm} habit={editingHabit} onClose={() => { setShowForm(false); setEditingHabit(undefined); }} onSuccess={() => { fetchData(); setShowForm(false); setEditingHabit(undefined); }} />
+      <HabitForm
+        open={formOpen}
+        habit={editingHabit}
+        onClose={() => {
+          setFormOpen(false);
+          setEditingHabit(undefined);
+        }}
+        onSuccess={() => {
+          void reload();
+          setFormOpen(false);
+          setEditingHabit(undefined);
+        }}
+      />
     </AppShell>
   );
 }

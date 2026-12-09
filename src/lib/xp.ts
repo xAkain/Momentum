@@ -1,133 +1,111 @@
 import { supabase } from './supabase';
-import type { HabitType } from '../types';
+import type { DateKey } from './dates';
+
+/**
+ * XP math and read access.
+ *
+ * XP is *written* exclusively by Postgres triggers/functions (see
+ * supabase/migrations/0001_init.sql) so a browser cannot mint it. This module
+ * only derives level progress and reads totals.
+ */
 
 export const XP_CONFIG = {
   EASY: 5,
   MEDIUM: 10,
-  HARD: 20,
+  HARD: 15,
   PERFECT_DAY: 50,
   MILESTONE_7_DAYS: 100,
   MILESTONE_30_DAYS: 500,
   MILESTONE_100_DAYS: 1000,
   MILESTONE_365_DAYS: 2000,
-};
+  MAX_LEVEL: 100,
+} as const;
 
+/**
+ * Cumulative XP required to *be* at `level`. Level 1 starts at 0 XP.
+ * Monotonic, so `levelFromXP` is a simple forward walk.
+ */
 export function xpForLevel(level: number): number {
-  return Math.round(100 * Math.pow(level, 1.4));
+  if (level <= 1) return 0;
+  return Math.round(100 * Math.pow(level - 1, 1.4));
 }
 
 export function levelFromXP(totalXP: number): number {
-  if (totalXP < 0) return 1;
+  if (!Number.isFinite(totalXP) || totalXP <= 0) return 1;
   let level = 1;
-  let required = xpForLevel(level);
-  while (totalXP >= required && level < 100) {
-    level++;
-    required = xpForLevel(level);
-  }
+  while (level < XP_CONFIG.MAX_LEVEL && totalXP >= xpForLevel(level + 1)) level += 1;
   return level;
 }
 
-export function xpToNextLevel(currentXP: number, currentLevel: number): number {
-  const nextLevel = currentLevel + 1;
-  return Math.max(0, xpForLevel(nextLevel) - currentXP);
+export interface LevelProgress {
+  level: number;
+  totalXP: number;
+  /** XP accumulated inside the current level. */
+  xpIntoLevel: number;
+  /** XP needed to finish the current level. */
+  xpForNextLevel: number;
+  xpToNextLevel: number;
+  /** 0..100, safe when a level needs no XP. */
+  percent: number;
 }
 
-export interface XPTransactionData {
-  user_id: string;
-  amount: number;
-  reason: string;
-  habit_completion_id?: string | null;
-  habit_id?: string;
-  date?: string;
-}
+export function levelProgress(totalXP: number): LevelProgress {
+  const safeXP = Math.max(0, Math.floor(totalXP || 0));
+  const level = levelFromXP(safeXP);
+  const levelStart = xpForLevel(level);
+  const nextStart = level >= XP_CONFIG.MAX_LEVEL ? levelStart : xpForLevel(level + 1);
+  const span = Math.max(0, nextStart - levelStart);
+  const into = Math.max(0, safeXP - levelStart);
 
-export async function awardXP(data: XPTransactionData): Promise<{ success: boolean; transaction?: any; error?: string }> {
-  const { data: session } = await supabase.auth.getSession();
-  if (!session.session) return { success: false, error: 'Not authenticated' };
-
-  // Prevent duplicate XP for same habit_completion_id + same reason
-  if (data.habit_completion_id) {
-    const { data: existing } = await supabase
-      .from('xp_transactions')
-      .select('id')
-      .eq('user_id', data.user_id)
-      .eq('habit_completion_id', data.habit_completion_id)
-      .eq('reason', data.reason);
-    if (existing && existing.length > 0) {
-      return { success: false, error: 'XP already awarded for this event' };
-    }
-  }
-
-  const insertData = {
-    user_id: data.user_id,
-    amount: data.amount,
-    reason: data.reason,
-    habit_completion_id: data.habit_completion_id || null,
-    created_at: new Date().toISOString(),
+  return {
+    level,
+    totalXP: safeXP,
+    xpIntoLevel: into,
+    xpForNextLevel: span,
+    xpToNextLevel: Math.max(0, span - into),
+    percent: span > 0 ? Math.min(100, Math.round((into / span) * 100)) : 100,
   };
+}
 
-  const { data: result, error } = await supabase
-    .from('xp_transactions')
-    .insert(insertData)
-    .select()
-    .single();
+export function xpToNextLevel(totalXP: number): number {
+  return levelProgress(totalXP).xpToNextLevel;
+}
 
-  if (error) return { success: false, error: error.message };
-  return { success: true, transaction: result };
+interface XPSummaryRow {
+  user_id: string;
+  total_xp: number | null;
+  last_earned_at: string | null;
 }
 
 export async function getUserTotalXP(userId: string): Promise<number> {
-  const { data } = await supabase
+  const { data, error } = await supabase
+    .from('user_xp_totals')
+    .select('total_xp')
+    .eq('user_id', userId)
+    .maybeSingle<XPSummaryRow>();
+
+  if (!error && data) return data.total_xp ?? 0;
+
+  // Fallback for databases created before the view existed.
+  const { data: rows, error: fallbackError } = await supabase
     .from('xp_transactions')
     .select('amount')
     .eq('user_id', userId);
-  if (!data) return 0;
-  return data.reduce((sum, tx) => sum + (tx.amount || 0), 0);
+  if (fallbackError) return 0;
+  return (rows ?? []).reduce((sum, row) => sum + (row.amount ?? 0), 0);
 }
 
-export async function getXPForToday(userId: string): Promise<number> {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(today.getDate() + 1);
+export async function getXPForDay(userId: string, date: DateKey): Promise<number> {
+  return getXPForRange(userId, date, date);
+}
 
-  const { data } = await supabase
+export async function getXPForRange(userId: string, from: DateKey, to: DateKey): Promise<number> {
+  const { data, error } = await supabase
     .from('xp_transactions')
     .select('amount')
     .eq('user_id', userId)
-    .gte('created_at', today.toISOString())
-    .lt('created_at', tomorrow.toISOString());
-  if (!data) return 0;
-  return data.reduce((sum, tx) => sum + (tx.amount || 0), 0);
-}
-
-export async function checkDailyPerfectBonus(habits: HabitType[], completions: any[]): Promise<boolean> {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(today.getDate() + 1);
-
-  // Filter active scheduled habits for today
-  const scheduledHabits = habits.filter((h) => {
-    const day = today.getDay();
-    if (!h.is_active || h.is_paused) return false;
-    if (h.rest_days?.includes(day)) return false;
-    switch (h.schedule_type) {
-      case 'daily': return true;
-      case 'weekdays': return day >= 1 && day <= 5;
-      case 'specific_days': return h.days_of_week?.includes(day) ?? false;
-      case 'weekly': return true; // Simplified
-      default: return true;
-    }
-  });
-
-  if (scheduledHabits.length === 0) return false;
-
-  const completedIds = new Set(
-    completions
-      .filter((c) => new Date(c.completed_at) >= today && new Date(c.completed_at) < tomorrow)
-      .map((c) => c.habit_id)
-  );
-
-  return scheduledHabits.every((h) => completedIds.has(h.id));
+    .gte('earned_on', from)
+    .lte('earned_on', to);
+  if (error) return 0;
+  return (data ?? []).reduce((sum, row) => sum + (row.amount ?? 0), 0);
 }
