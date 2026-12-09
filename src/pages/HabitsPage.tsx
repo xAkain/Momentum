@@ -6,12 +6,22 @@ import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { HabitForm } from '../components/HabitForm';
+import { HabitCompletionControl } from '../components/HabitCompletionControl';
+import { MilestoneToast } from '../components/MilestoneToast';
 import { useAuth } from '../context/AuthContext';
 import { useHabitData } from '../hooks/useHabitData';
 import { supabase } from '../lib/supabase';
 import { calculateStreak } from '../lib/streaks';
 import { completedDaysFor } from '../lib/completions';
-import { scheduleLabel } from '../lib/schedule';
+import {
+  isHabitRunningOn,
+  isScheduledOn,
+  isWeeklyQuota,
+  scheduleLabel,
+  weeklyProgress,
+  weeklyTarget,
+} from '../lib/schedule';
+import { ACHIEVEMENTS } from '../lib/achievements';
 import type { Category, Habit } from '../types';
 
 type StatusFilter = 'all' | 'active' | 'paused' | 'archived';
@@ -28,6 +38,7 @@ export function HabitsPage() {
   const [formOpen, setFormOpen] = useState(searchParams.get('new') === '1');
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [unlockedToast, setUnlockedToast] = useState<string | null>(null);
 
   const [categories, setCategories] = useState<Category[]>([]);
 
@@ -90,9 +101,21 @@ export function HabitsPage() {
     setBusyId(null);
   };
 
+  const handleUnlocked = (keys: string[]) => {
+    const definition = ACHIEVEMENTS.find((achievement) => achievement.key === keys[0]);
+    if (definition) setUnlockedToast(`${definition.title} — ${definition.description}`);
+  };
+
   return (
     <AppShell showHeader={false}>
       <div className="mx-auto max-w-4xl px-4 md:px-0">
+        {unlockedToast && (
+          <MilestoneToast
+            title="Achievement unlocked"
+            message={unlockedToast}
+            onClose={() => setUnlockedToast(null)}
+          />
+        )}
         <div className="mb-6 flex items-center justify-between">
           <div>
             <h1 className="text-3xl font-extrabold tracking-tight md:text-4xl">Habits</h1>
@@ -187,7 +210,10 @@ export function HabitsPage() {
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
             {filtered.map((habit) => {
-              const streak = calculateStreak(habit, completedDaysFor(habit.id, index), { today });
+              const days = completedDaysFor(habit.id, index);
+              const streak = calculateStreak(habit, days, { today });
+              const canLogToday =
+                isHabitRunningOn(habit, today) && (isWeeklyQuota(habit) || isScheduledOn(habit, today));
               return (
                 <div key={habit.id} className="rounded-2xl border border-subtle bg-surface p-5 shadow-sm transition-all hover:shadow-md">
                   <div className="flex items-start justify-between gap-3">
@@ -262,6 +288,26 @@ export function HabitsPage() {
                       {!habit.is_active ? 'Archived' : habit.is_paused ? 'Paused' : 'Active'}
                     </Badge>
                   </div>
+
+                  {habit.is_active && !habit.is_paused && (
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-subtle pt-3">
+                      <span className="text-xs font-semibold text-text-tertiary">
+                        {isWeeklyQuota(habit)
+                          ? `This week · ${Math.min(weeklyProgress(habit, days, today).completed, weeklyTarget(habit))}/${weeklyTarget(habit)} sessions`
+                          : canLogToday
+                            ? 'Today'
+                            : 'Not scheduled today'}
+                      </span>
+                      {canLogToday && (
+                        <HabitCompletionControl
+                          habit={habit}
+                          completion={index.get(today)?.get(habit.id)}
+                          onChanged={() => void reload()}
+                          onUnlocked={handleUnlocked}
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
