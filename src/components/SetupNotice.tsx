@@ -63,7 +63,7 @@ export function SetupNotice() {
             Save them in <code>.env</code> (see <code>.env.example</code>).
           </li>
           <li>
-            Run <code>supabase/migrations/0001_init.sql</code> in the SQL editor, or <code>supabase db push</code>.
+            Apply every file in <code>supabase/migrations/</code> in filename order, or run <code>supabase db push</code>.
           </li>
           <li>Restart the dev server.</li>
         </ol>
