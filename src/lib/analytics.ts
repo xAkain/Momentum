@@ -1,180 +1,291 @@
 import { supabase } from './supabase';
-import { calculateStreak } from './streaks';
-import type { HabitType, HabitCompletion } from '../types';
+import type { Category, Habit, HabitCompletion } from '../types';
+import { addDays, formatDateKey, type DateKey, weekdayOf, startOfWeek, enumerateDays } from './dates';
+import { isScheduledOn } from './schedule';
+import {
+  buildCompletionIndex,
+  completedDaysFor,
+  type CompletionIndex,
+} from './completions';
+import { calculateStreak, habitConsistency, type HabitConsistency } from './streaks';
+
+/**
+ * Analytics: one pure aggregation (`computeAnalytics`) plus a thin fetcher.
+ * A pure core means the maths is unit-testable and the page can never disagree
+ * with the calendar/heatmap.
+ */
+
+export const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+export const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+export interface HabitPerformance extends HabitConsistency {
+  name: string;
+  sessions: number;
+  currentStreak: number;
+  longestStreak: number;
+  streakUnit: 'day' | 'week';
+}
+
+export interface CategoryPerformance {
+  categoryId: string | null;
+  categoryName: string;
+  habitCount: number;
+  scheduled: number;
+  completed: number;
+  rate: number;
+}
+
+export interface WeekdayConsistency {
+  weekday: number;
+  label: string;
+  scheduled: number;
+  completed: number;
+  percent: number;
+}
+
+export interface WeeklyTrendPoint {
+  weekStart: DateKey;
+  label: string;
+  scheduled: number;
+  completed: number;
+  percent: number;
+}
 
 export interface AnalyticsData {
   rangeDays: number;
+  from: DateKey;
+  to: DateKey;
+  historyDays: number;
   totalCompletions: number;
-  scheduledCount: number;
+  scheduledOpportunities: number;
   completionRate: number;
-  bestHabitName: string;
-  bestWeekdayName: string;
-  habits: HabitType[];
+  perfectDays: number;
+  activeDays: number;
+  activeHabitCount: number;
+  bestHabitName: string | null;
+  weakestHabitName: string | null;
+  bestWeekdayName: string | null;
+  mostConsistentWeekdayName: string | null;
+  bestMonthName: string | null;
+  habits: Habit[];
   completions: HabitCompletion[];
-  // Extended Phase 4 fields
-  categoryPerformance: { categoryId: string | null; categoryName: string; rate: number; habitCount: number }[];
-  habitPerformance: { habitId: string; name: string; rate: number; sessions: number; currentStreak: number; longestStreak: number }[];
-  weeklyConsistency: { label: string; percent: number; completed: number; scheduled: number }[];
-  bestMonthName: string;
-  weakestHabitName: string;
-  mostConsistentWeekdayName: string;
+  habitPerformance: HabitPerformance[];
+  categoryPerformance: CategoryPerformance[];
+  weekdayConsistency: WeekdayConsistency[];
+  weeklyTrend: WeeklyTrendPoint[];
 }
 
-export async function getAnalyticsData(userId: string, rangeDays: number = 30): Promise<AnalyticsData> {
-  const endDate = new Date();
-  const startDate = new Date();
-  startDate.setDate(endDate.getDate() - rangeDays);
+export interface ComputeAnalyticsInput {
+  habits: readonly Habit[];
+  /** Completions covering at least the range; more history improves streaks. */
+  completions: readonly HabitCompletion[];
+  categories?: readonly Category[];
+  rangeDays: number;
+  today: DateKey;
+}
 
-  const { data: habits } = await supabase.from('habits').select('*').eq('user_id', userId).eq('is_active', true);
-  const { data: completions } = await supabase.from('habit_completions').select('*').eq('user_id', userId).gte('completed_at', startDate.toISOString()).lte('completed_at', endDate.toISOString());
+function clampRange(rangeDays: number): number {
+  if (!Number.isFinite(rangeDays)) return 30;
+  return Math.min(730, Math.max(1, Math.round(rangeDays)));
+}
 
-  const habitsList = habits || [];
-  const completionsList = completions || [];
-
-  const totalCompletions = completionsList.length;
-  const scheduledCount = habitsList.length;
-
-  // More accurate rate: sum of actual scheduled days per habit in range / total scheduled opportunities
-  // Simplified for speed: use daily average approximation based on real data
-  let totalScheduledOpportunities = 0;
-  for (const h of habitsList) {
-    const habitStart = new Date(Math.max(startDate.getTime(), new Date(h.start_date || startDate).getTime()));
-    const daysInRange = Math.ceil((endDate.getTime() - habitStart.getTime()) / (1000 * 60 * 60 * 24));
-    const daysPerWeek = h.schedule_type === 'weekly' ? (h.times_per_week || 1) : (h.schedule_type === 'daily' ? 7 : (h.schedule_type === 'weekdays' ? 5 : 7));
-    totalScheduledOpportunities += Math.max(0, Math.min(daysInRange, rangeDays) * (daysPerWeek / 7));
+function aggregate(
+  habits: readonly Habit[],
+  index: CompletionIndex,
+  from: DateKey,
+  to: DateKey,
+): { scheduled: number; completed: number; rate: number } {
+  let scheduled = 0;
+  let completed = 0;
+  for (const habit of habits) {
+    const consistency = habitConsistency(habit, completedDaysFor(habit.id, index), from, to);
+    scheduled += consistency.scheduled;
+    completed += consistency.completed;
   }
-  const completionRate = totalScheduledOpportunities > 0 ? Math.round((totalCompletions / totalScheduledOpportunities) * 100) : 0;
+  return {
+    scheduled,
+    completed,
+    rate: scheduled > 0 ? Math.min(100, Math.round((completed / scheduled) * 100)) : 0,
+  };
+}
 
-  // Best habit
-  const habitCompletionCounts: Record<string, number> = {};
-  for (const c of completionsList) {
-    habitCompletionCounts[c.habit_id] = (habitCompletionCounts[c.habit_id] || 0) + 1;
-  }
-  let bestHabitId: string | null = null;
-  let bestHabitCount = 0;
-  for (const [hid, count] of Object.entries(habitCompletionCounts)) {
-    if (count > bestHabitCount) {
-      bestHabitCount = count;
-      bestHabitId = hid;
+export function computeAnalytics(input: ComputeAnalyticsInput): AnalyticsData {
+  const { habits, completions, categories = [], today } = input;
+  const rangeDays = clampRange(input.rangeDays);
+  const from = addDays(today, -(rangeDays - 1));
+  const to = today;
+
+  const index = buildCompletionIndex(completions);
+  const inRange = completions.filter((completion) => completion.completed_on >= from && completion.completed_on <= to);
+  const inRangeIndex = buildCompletionIndex(inRange);
+
+  const overall = aggregate(habits, index, from, to);
+
+  // ---- per habit ----
+  const habitPerformance: HabitPerformance[] = habits.map((habit) => {
+    const days = completedDaysFor(habit.id, index);
+    const consistency = habitConsistency(habit, days, from, to);
+    const streak = calculateStreak(habit, days, { today });
+    const sessions = inRange.filter((completion) => completion.habit_id === habit.id).length;
+    return {
+      ...consistency,
+      name: habit.name,
+      sessions,
+      currentStreak: streak.currentStreak,
+      longestStreak: streak.longestStreak,
+      streakUnit: streak.unit,
+    };
+  });
+
+  const ranked = habitPerformance.filter((habit) => habit.scheduled > 0);
+  const best = [...ranked].sort((a, b) => b.rate - a.rate || b.completed - a.completed)[0] ?? null;
+  const weakest = [...ranked].sort((a, b) => a.rate - b.rate || a.completed - b.completed)[0] ?? null;
+
+  // ---- weekday breakdown (daily obligations only) ----
+  const weekdayCounts = WEEKDAY_NAMES.map((label, weekday) => ({
+    weekday,
+    label,
+    scheduled: 0,
+    completed: 0,
+    percent: 0,
+  }));
+
+  for (const key of enumerateDays(from, to)) {
+    const weekday = weekdayOf(key);
+    const bucket = weekdayCounts[weekday];
+    const completionsToday = inRangeIndex.get(key);
+    for (const habit of habits) {
+      if (!isScheduledOn(habit, key)) continue;
+      bucket.scheduled += 1;
+      if (completionsToday?.has(habit.id)) bucket.completed += 1;
     }
   }
-  const bestHabitName = bestHabitId ? (habitsList.find((h) => h.id === bestHabitId)?.name || '--') : '--';
-
-  // Weakest habit (fewest completions among active)
-  let weakestHabitId: string | null = null;
-  let weakestCount = Infinity;
-  for (const h of habitsList) {
-    const count = habitCompletionCounts[h.id] || 0;
-    if (count < weakestCount && count >= 0) {
-      weakestCount = count;
-      weakestHabitId = h.id;
-    }
+  for (const bucket of weekdayCounts) {
+    bucket.percent = bucket.scheduled > 0 ? Math.round((bucket.completed / bucket.scheduled) * 100) : 0;
   }
-  const weakestHabitName = weakestHabitId ? (habitsList.find((h) => h.id === weakestHabitId)?.name || '--') : '--';
 
-  // Most productive weekday
-  const weekdayCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
-  for (const c of completionsList) {
-    const d = new Date(c.completed_at);
-    weekdayCounts[d.getDay()] = (weekdayCounts[d.getDay()] || 0) + 1;
-  }
-  let bestWeekday = 0;
-  let bestWeekdayCount = 0;
-  for (let i = 0; i < 7; i++) {
-    if (weekdayCounts[i] > bestWeekdayCount) {
-      bestWeekdayCount = weekdayCounts[i];
-      bestWeekday = i;
-    }
-  }
-  const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const byCompletions = [...weekdayCounts].sort((a, b) => b.completed - a.completed)[0] ?? null;
+  const byRate = [...weekdayCounts].filter((b) => b.scheduled > 0).sort((a, b) => b.percent - a.percent)[0] ?? null;
 
-  // Category performance (real data: average consistency of habits in category)
-  const categoryPerformance: AnalyticsData['categoryPerformance'] = [];
-  const categoryIds = new Set(habitsList.map((h) => h.category_id || 'none'));
-  for (const catId of categoryIds) {
-    const catHabits = habitsList.filter((h) => (h.category_id || 'none') === catId);
-    const catCompletions = completionsList.filter((c) => catHabits.some((h) => h.id === c.habit_id));
-    const rate = catHabits.length > 0 ? Math.round((catCompletions.length / (catHabits.length * Math.min(rangeDays, 30))) * 100) : 0;
+  // ---- weekly trend ----
+  const weeklyTrend: WeeklyTrendPoint[] = [];
+  const firstWeek = startOfWeek(from);
+  const lastWeek = startOfWeek(to);
+  for (let week = firstWeek; week <= lastWeek; week = addDays(week, 7)) {
+    const weekEnd = addDays(week, 6);
+    const windowFrom = week < from ? from : week;
+    const windowTo = weekEnd > to ? to : weekEnd;
+    const totals = aggregate(habits, index, windowFrom, windowTo);
+    weeklyTrend.push({
+      weekStart: week,
+      label: formatDateKey(week, { month: 'short', day: 'numeric' }),
+      scheduled: totals.scheduled,
+      completed: totals.completed,
+      percent: totals.rate,
+    });
+  }
+
+  // ---- categories ----
+  const categoryPerformance: CategoryPerformance[] = [];
+  const categoryNameById = new Map(categories.map((category) => [category.id, category.name]));
+  const groups = new Map<string | null, Habit[]>();
+  for (const habit of habits) {
+    const key = habit.category_id && categoryNameById.has(habit.category_id) ? habit.category_id : null;
+    const group = groups.get(key) ?? [];
+    group.push(habit);
+    groups.set(key, group);
+  }
+  for (const [categoryId, group] of groups) {
+    const totals = aggregate(group, index, from, to);
     categoryPerformance.push({
-      categoryId: catId === 'none' ? null : catId,
-      categoryName: catId === 'none' ? 'Uncategorized' : (catHabits[0]?.category_id ? 'Category' : 'Uncategorized'), // Simplified name; real categories fetched separately
-      rate: Math.max(0, Math.min(100, rate)),
-      habitCount: catHabits.length,
+      categoryId,
+      categoryName: categoryId ? categoryNameById.get(categoryId) ?? 'Unknown category' : 'Uncategorized',
+      habitCount: group.length,
+      scheduled: totals.scheduled,
+      completed: totals.completed,
+      rate: totals.rate,
     });
   }
-  // Fetch real category names
-  const { data: categories } = await supabase.from('categories').select('id,name').eq('user_id', userId);
-  const catNameMap = new Map((categories || []).map((c) => [c.id, c.name]));
-  for (const cp of categoryPerformance) {
-    if (cp.categoryId) cp.categoryName = catNameMap.get(cp.categoryId) || 'Unknown';
+  categoryPerformance.sort((a, b) => b.rate - a.rate);
+
+  // ---- perfect / active days ----
+  let perfectDays = 0;
+  let activeDays = 0;
+  for (const key of enumerateDays(from, to)) {
+    const completedToday = inRangeIndex.get(key);
+    if (completedToday && completedToday.size > 0) activeDays += 1;
+    const due = habits.filter((habit) => isScheduledOn(habit, key));
+    if (due.length > 0 && due.every((habit) => completedToday?.has(habit.id))) perfectDays += 1;
   }
 
-  // Habit performance
-  const habitPerformance: AnalyticsData['habitPerformance'] = [];
-  for (const h of habitsList) {
-    const habitComps = completionsList.filter((c) => c.habit_id === h.id);
-    const rate = Math.round((habitComps.length / Math.max(1, Math.min(rangeDays, 30))) * 100);
-    const streakResult = calculateStreak(h, habitComps);
-    habitPerformance.push({
-      habitId: h.id,
-      name: h.name,
-      rate: Math.max(0, Math.min(100, rate)),
-      sessions: habitComps.length,
-      currentStreak: streakResult.currentStreak,
-      longestStreak: streakResult.longestStreak,
-    });
+  // ---- best month (within the fetched history window) ----
+  const monthCounts = new Map<string, number>();
+  for (const completion of completions) {
+    const month = completion.completed_on.slice(0, 7);
+    monthCounts.set(month, (monthCounts.get(month) ?? 0) + 1);
   }
-  // Sort by rate desc
-  habitPerformance.sort((a, b) => b.rate - a.rate);
-
-  // Weekly consistency (last 7 days aggregated by weekday)
-  const weeklyConsistency: AnalyticsData['weeklyConsistency'] = [];
-  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  for (let i = 0; i < 7; i++) {
-    const daysInRange = Math.min(7, rangeDays);
-    const percent = daysInRange > 0 ? Math.round(((weekdayCounts[i] || 0) / (daysInRange / 7)) * 100) : 0;
-    weeklyConsistency.push({
-      label: weekdays[i],
-      percent: Math.max(0, Math.min(100, percent)),
-      completed: weekdayCounts[i] || 0,
-      scheduled: Math.round(daysInRange / 7),
-    });
-  }
-
-  // Best month (simplified from history)
-  const { data: allCompletions } = await supabase.from('habit_completions').select('completed_at').eq('user_id', userId);
-  const monthCounts: Record<string, number> = {};
-  for (const c of allCompletions || []) {
-    const d = new Date(c.completed_at);
-    const key = `${d.getFullYear()}-${d.getMonth() + 1}`;
-    monthCounts[key] = (monthCounts[key] || 0) + 1;
-  }
-  let bestMonthKey = '--';
-  let bestMonthCount = 0;
-  for (const [key, count] of Object.entries(monthCounts)) {
-    if (count > bestMonthCount) {
-      bestMonthCount = count;
-      bestMonthKey = key;
-    }
-  }
-  const [yearStr, monthStr] = bestMonthKey.split('-');
-  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-  const bestMonthName = bestMonthKey !== '--' ? `${monthNames[parseInt(monthStr, 10) - 1]} ${yearStr}` : '--';
+  const bestMonth = [...monthCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+  const bestMonthName = bestMonth
+    ? formatDateKey(`${bestMonth[0]}-01`, { month: 'long', year: 'numeric' })
+    : null;
 
   return {
     rangeDays,
-    totalCompletions,
-    scheduledCount,
-    completionRate,
-    bestHabitName,
-    bestWeekdayName: weekdayNames[bestWeekday],
-    habits: habitsList,
-    completions: completionsList,
-    categoryPerformance,
-    habitPerformance,
-    weeklyConsistency,
+    from,
+    to,
+    historyDays: Math.max(1, new Set(completions.map((c) => c.completed_on)).size),
+    totalCompletions: inRange.length,
+    scheduledOpportunities: overall.scheduled,
+    completionRate: overall.rate,
+    perfectDays,
+    activeDays,
+    activeHabitCount: habits.length,
+    bestHabitName: best?.name ?? null,
+    weakestHabitName: weakest?.name ?? null,
+    bestWeekdayName: byCompletions && byCompletions.completed > 0 ? byCompletions.label : null,
+    mostConsistentWeekdayName: byRate?.label ?? null,
     bestMonthName,
-    weakestHabitName,
-    mostConsistentWeekdayName: weekdayNames[bestWeekday],
+    habits: [...habits],
+    completions: inRange,
+    habitPerformance: habitPerformance.sort((a, b) => b.rate - a.rate || a.name.localeCompare(b.name)),
+    categoryPerformance,
+    weekdayConsistency: weekdayCounts,
+    weeklyTrend,
   };
 }
+
+export async function getAnalyticsData(
+  userId: string,
+  rangeDays: number = 30,
+  today: DateKey,
+): Promise<{ data: AnalyticsData | null; error?: string }> {
+  const safeRange = clampRange(rangeDays);
+  // Fetch enough history for streaks and "best month" without scanning the table.
+  const historyDays = Math.min(730, Math.max(safeRange, 365));
+  const historyFrom = addDays(today, -(historyDays - 1));
+
+  const [habitsResult, completionsResult, categoriesResult] = await Promise.all([
+    supabase.from('habits').select('*').eq('user_id', userId).eq('is_active', true).order('sort_order'),
+    supabase
+      .from('habit_completions')
+      .select('*')
+      .eq('user_id', userId)
+      .gte('completed_on', historyFrom)
+      .lte('completed_on', today),
+    supabase.from('categories').select('*').eq('user_id', userId),
+  ]);
+
+  const error = habitsResult.error ?? completionsResult.error ?? categoriesResult.error;
+  if (error) return { data: null, error: error.message };
+
+  return {
+    data: computeAnalytics({
+      habits: (habitsResult.data ?? []) as Habit[],
+      completions: (completionsResult.data ?? []) as HabitCompletion[],
+      categories: (categoriesResult.data ?? []) as Category[],
+      rangeDays: safeRange,
+      today,
+    }),
+  };
+}
+

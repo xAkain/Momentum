@@ -1,245 +1,313 @@
-import { useState, useEffect } from 'react';
-import { TrendingUp, Activity, Target, ChevronDown } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { useEffect, useMemo, useState } from 'react';
+import { Activity, CalendarRange, Flame, Target, TrendingUp } from 'lucide-react';
 import { AppShell } from '../components/layout/AppShell';
 import { Card } from '../components/ui/Card';
-import { getAnalyticsData } from '../lib/analytics';
+import { useAuth } from '../context/AuthContext';
+import { getAnalyticsData, type AnalyticsData } from '../lib/analytics';
+import { formatDateKey } from '../lib/dates';
+
+const RANGE_OPTIONS = [
+  { label: '7D', days: 7 },
+  { label: '30D', days: 30 },
+  { label: '90D', days: 90 },
+  { label: '1Y', days: 365 },
+];
 
 export function AnalyticsPage() {
+  const { user, today } = useAuth();
   const [rangeDays, setRangeDays] = useState(30);
   const [customRange, setCustomRange] = useState(false);
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
-  const [timeScale, setTimeScale] = useState<'week' | 'month' | 'year'>('month');
-  const [data, setData] = useState<any>(null);
+  const [data, setData] = useState<AnalyticsData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const fetch = async () => {
-      setLoading(true);
-      const { data: session } = await supabase.auth.getSession();
-      if (session.session) {
-        const analytics = await getAnalyticsData(session.session.user.id, rangeDays);
-        setData(analytics);
-      }
+    if (!user) return;
+    let active = true;
+    setLoading(true);
+    setError(null);
+    getAnalyticsData(user.id, rangeDays, today).then((result) => {
+      if (!active) return;
+      if (result.error) setError(result.error);
+      setData(result.data);
       setLoading(false);
+    });
+    return () => {
+      active = false;
     };
-    fetch();
-  }, [rangeDays]);
+  }, [user, rangeDays, today]);
 
-  const handleCustomRange = () => {
-    if (customStart && customEnd) {
-      const start = new Date(customStart);
-      const end = new Date(customEnd);
-      const days = Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
-      if (days > 0 && days <= 730) {
-        setRangeDays(days);
-      }
+  const applyCustomRange = () => {
+    if (!customStart || !customEnd) {
+      setCustomRange(false);
+      return;
     }
-    setCustomRange(false);
+    const start = new Date(`${customStart}T00:00:00Z`);
+    const end = new Date(`${customEnd}T00:00:00Z`);
+    const days = Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
+    if (Number.isFinite(days) && days >= 1 && days <= 730) {
+      setRangeDays(days);
+      setCustomRange(false);
+    }
   };
 
-  // Filtered data for time scale (simplified: use data as-is but label accordingly)
-  const displayScaleLabel = timeScale === 'week' ? 'Last 7 days' : timeScale === 'year' ? 'Last 365 days' : `Last ${rangeDays} days`;
+  const rangeLabel = useMemo(() => {
+    if (!data) return `Last ${rangeDays} days`;
+    if (rangeDays === 1) return formatDateKey(data.to, { month: 'short', day: 'numeric' });
+    return `${formatDateKey(data.from, { month: 'short', day: 'numeric' })} – ${formatDateKey(data.to, { month: 'short', day: 'numeric' })}`;
+  }, [data, rangeDays]);
 
   return (
     <AppShell showHeader={false}>
-      <div className="max-w-5xl mx-auto px-4 md:px-0">
-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
+      <div className="mx-auto max-w-5xl px-4 md:px-0">
+        <div className="mb-6 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
           <div>
-            <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight">Analytics</h1>
-            <p className="text-text-secondary mt-1">Real statistics from your habit history. No fabricated numbers.</p>
+            <h1 className="text-3xl font-extrabold tracking-tight md:text-4xl">Analytics</h1>
+            <p className="mt-1 text-text-secondary">
+              Every number here is calculated from your own completions and schedule.
+            </p>
           </div>
-          <div className="flex flex-wrap gap-2 items-center">
-            {[7, 30, 90, 365].map((d) => (
+          <div className="flex flex-wrap items-center gap-2">
+            {RANGE_OPTIONS.map((option) => (
               <button
-                key={d}
-                onClick={() => { setRangeDays(d); setTimeScale(d <= 7 ? 'week' : d >= 365 ? 'year' : 'month'); }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${rangeDays === d ? 'bg-emerald-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'}`}
+                key={option.days}
+                type="button"
+                onClick={() => setRangeDays(option.days)}
+                aria-pressed={rangeDays === option.days}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  rangeDays === option.days
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-surface-subtle text-text-secondary hover:text-text-primary'
+                }`}
               >
-                {d === 365 ? '1Y' : d === 7 ? '7D' : d === 30 ? '30D' : `${d}`}
+                {option.label}
               </button>
             ))}
-            <div className="relative">
-              <button
-                onClick={() => setCustomRange(!customRange)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1 ${customRange ? 'bg-amber-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'}`}
-              >
-                Custom <ChevronDown size={12} />
-              </button>
-              {customRange && (
-                <div className="absolute right-0 top-full mt-2 bg-surface border border-subtle rounded-2xl shadow-xl p-3 z-50 w-64">
-                  <p className="text-xs font-bold text-text-tertiary mb-2">Custom Range</p>
-                  <div className="flex gap-2 mb-2">
-                    <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} className="w-full text-xs p-2 rounded-lg bg-background border border-subtle" />
-                    <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} className="w-full text-xs p-2 rounded-lg bg-background border border-subtle" />
-                  </div>
-                  <button onClick={handleCustomRange} className="w-full py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700">Apply</button>
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => setCustomRange(!customRange)}
+              aria-expanded={customRange}
+              className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                customRange ? 'bg-amber-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <CalendarRange size={12} aria-hidden /> Custom
+            </button>
           </div>
         </div>
 
-        {/* Time scale selector for charts */}
-        <div className="flex gap-2 mb-6">
-          {(['week', 'month', 'year'] as const).map((s) => (
-            <button
-              key={s}
-              onClick={() => setTimeScale(s)}
-              className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors ${timeScale === s ? 'bg-amber-600 text-white' : 'bg-surface-subtle text-text-secondary hover:text-text-primary'}`}
-            >
-              {s === 'week' ? 'Week' : s === 'month' ? 'Month' : 'Year'}
-            </button>
-          ))}
-        </div>
+        {customRange && (
+          <Card className="mb-6">
+            <p className="mb-2 text-xs font-bold text-text-tertiary">Custom range</p>
+            <div className="flex flex-wrap items-end gap-2">
+              <div>
+                <label htmlFor="range-start" className="mb-1 block text-xs text-text-secondary">
+                  From
+                </label>
+                <input
+                  id="range-start"
+                  type="date"
+                  value={customStart}
+                  max={today}
+                  onChange={(event) => setCustomStart(event.target.value)}
+                  className="rounded-lg border border-subtle bg-background p-2 text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="range-end" className="mb-1 block text-xs text-text-secondary">
+                  To
+                </label>
+                <input
+                  id="range-end"
+                  type="date"
+                  value={customEnd}
+                  max={today}
+                  onChange={(event) => setCustomEnd(event.target.value)}
+                  className="rounded-lg border border-subtle bg-background p-2 text-xs"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={applyCustomRange}
+                className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+              >
+                Apply
+              </button>
+              <p className="text-xs text-text-tertiary">Up to 730 days</p>
+            </div>
+          </Card>
+        )}
+
+        {error && (
+          <Card className="mb-6 border-red-200 bg-red-50 p-4 dark:border-red-900 dark:bg-red-900/10">
+            <p role="alert" className="text-sm font-medium text-red-700 dark:text-red-300">
+              {error}
+            </p>
+          </Card>
+        )}
 
         {loading ? (
-          <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-28 bg-surface border border-subtle rounded-2xl animate-pulse" />
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+            {[1, 2, 3, 4].map((key) => (
+              <div key={key} className="h-28 animate-pulse rounded-2xl border border-subtle bg-surface" />
             ))}
           </div>
-        ) : data ? (
+        ) : !data ? (
+          <Card className="p-10 text-center">
+            <p className="text-sm text-text-secondary">No analytics available yet.</p>
+          </Card>
+        ) : data.scheduledOpportunities === 0 ? (
+          <Card className="p-10 text-center">
+            <h2 className="mb-2 text-xl font-extrabold tracking-tight">Nothing scheduled in this range</h2>
+            <p className="text-sm text-text-secondary">
+              Create a habit with a schedule to start seeing completion rates and trends.
+            </p>
+          </Card>
+        ) : (
           <>
-            {/* Key Stats */}
-            <div className="grid md:grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
+            <div className="mb-6 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
               <Card>
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Completion Rate</p>
-                <p className="text-3xl font-extrabold text-text-primary">{data.completionRate ?? 0}%</p>
-                <p className="text-xs text-text-secondary mt-1">Over {displayScaleLabel}</p>
+                <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Completion rate</p>
+                <p className="text-3xl font-extrabold text-text-primary">{data.completionRate}%</p>
+                <p className="mt-1 text-xs text-text-secondary">
+                  {data.scheduledOpportunities} scheduled · {rangeLabel}
+                </p>
               </Card>
               <Card>
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Total Completions</p>
-                <p className="text-3xl font-extrabold text-text-primary">{data.totalCompletions ?? 0}</p>
-                <p className="text-xs text-text-secondary mt-1">Across {data.scheduledCount ?? 0} active habits</p>
+                <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Completions</p>
+                <p className="text-3xl font-extrabold text-text-primary">{data.totalCompletions}</p>
+                <p className="mt-1 text-xs text-text-secondary">
+                  {data.activeDays} active {data.activeDays === 1 ? 'day' : 'days'}
+                </p>
               </Card>
               <Card>
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Best Habit</p>
-                <p className="text-xl font-extrabold text-text-primary truncate" title={data.bestHabitName}>{data.bestHabitName ?? '--'}</p>
-                <p className="text-xs text-text-secondary mt-1">Most completed sessions</p>
+                <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Perfect days</p>
+                <p className="text-3xl font-extrabold text-text-primary">{data.perfectDays}</p>
+                <p className="mt-1 text-xs text-text-secondary">Every scheduled habit done</p>
               </Card>
               <Card>
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Most Consistent Day</p>
-                <p className="text-xl font-extrabold text-text-primary truncate">{data.bestWeekdayName ?? '--'}</p>
-                <p className="text-xs text-text-secondary mt-1">Based on completions</p>
-              </Card>
-              <Card>
-                <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Best Month</p>
-                <p className="text-xl font-extrabold text-text-primary truncate">{data.bestMonthName ?? '--'}</p>
-                <p className="text-xs text-text-secondary mt-1">Highest activity</p>
+                <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Best month</p>
+                <p className="truncate text-xl font-extrabold text-text-primary">{data.bestMonthName ?? '—'}</p>
+                <p className="mt-1 text-xs text-text-secondary">Last 12 months of history</p>
               </Card>
             </div>
 
-            {/* Weekly Completion Chart */}
-            <Card className="p-6 mb-6">
-              <div className="flex items-center gap-2 mb-4">
-                <Activity size={20} className="text-emerald-600" />
-                <h3 className="text-lg font-extrabold tracking-tight">Weekly Consistency Trend</h3>
-                <span className="text-xs text-text-tertiary ml-auto">{displayScaleLabel}</span>
+            <Card className="mb-6 p-6">
+              <div className="mb-4 flex items-center gap-2">
+                <Activity size={20} className="text-emerald-600" aria-hidden />
+                <h2 className="text-lg font-extrabold tracking-tight">Consistency by weekday</h2>
+                <span className="ml-auto text-xs text-text-tertiary">{rangeLabel}</span>
               </div>
-              <div className="overflow-x-auto pb-2">
-                <div className="min-w-[500px]">
-                  <div className="flex items-end gap-3 h-48">
-                    {(data.weeklyConsistency || []).map((w: any, i: number) => (
-                      <div key={w.label || i} className="flex-1 flex flex-col items-center gap-2">
-                        <div className="w-full bg-emerald-100 dark:bg-emerald-900/20 rounded-t-lg relative overflow-hidden" style={{ height: `${Math.max(10, (w.percent || 0) / 2)}%` }}>
-                          <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-emerald-500 to-emerald-300 dark:from-emerald-600 dark:to-emerald-400 rounded-t-lg" style={{ height: '100%', opacity: 0.9 }} />
-                        </div>
-                        <span className="text-[10px] font-bold text-text-tertiary">{w.label}</span>
-                        <span className="text-xs font-extrabold text-text-primary">{w.percent || 0}%</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-              <p className="text-xs text-text-tertiary mt-3">Based on actual habit history. Each bar shows daily consistency percentage.</p>
-            </Card>
-
-            {/* Category Performance */}
-            <Card className="p-6 mb-6">
-              <div className="flex items-center gap-2 mb-4">
-                <Target size={20} className="text-amber-600" />
-                <h3 className="text-lg font-extrabold tracking-tight">Category Performance</h3>
-              </div>
-              <div className="grid md:grid-cols-3 lg:grid-cols-4 gap-3">
-                {(data.categoryPerformance || []).map((cat: any) => (
-                  <div key={cat.categoryId || 'none'} className="p-4 rounded-2xl bg-background border border-subtle hover:border-amber-300 dark:hover:border-amber-800 transition-colors">
-                    <p className="text-sm font-bold text-text-primary">{cat.categoryName}</p>
-                    <p className="text-xs text-text-tertiary">{cat.habitCount} habits</p>
-                    <div className="flex items-center gap-2 mt-2">
-                      <div className="flex-1 h-2 rounded-full bg-surface-subtle overflow-hidden">
-                        <div className="h-full rounded-full bg-gradient-to-r from-amber-400 to-amber-600" style={{ width: `${Math.max(0, Math.min(100, cat.rate || 0))}%` }} />
-                      </div>
-                      <span className="text-xs font-extrabold text-amber-600 w-8 text-right">{cat.rate || 0}%</span>
+              <div className="space-y-2">
+                {data.weekdayConsistency.map((day) => (
+                  <div key={day.weekday} className="flex items-center gap-3">
+                    <span className="w-9 text-xs font-semibold text-text-secondary">{day.label.slice(0, 3)}</span>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600"
+                        style={{ width: `${day.percent}%` }}
+                      />
                     </div>
-                    <p className="text-xs text-text-tertiary mt-1">Real aggregated data</p>
+                    <span className="w-24 text-right text-xs text-text-tertiary">
+                      {day.scheduled > 0 ? `${day.completed}/${day.scheduled} · ${day.percent}%` : 'no data'}
+                    </span>
                   </div>
                 ))}
               </div>
+              <p className="mt-3 text-xs text-text-tertiary">
+                Share of scheduled daily habits completed on each weekday.
+              </p>
             </Card>
 
-            {/* Habit Performance */}
-            <Card className="p-6 mb-6">
-              <div className="flex items-center gap-2 mb-4">
-                <Target size={20} className="text-emerald-600" />
-                <h3 className="text-lg font-extrabold tracking-tight">Habit Performance</h3>
+            <Card className="mb-6 p-6">
+              <div className="mb-4 flex items-center gap-2">
+                <TrendingUp size={20} className="text-emerald-600" aria-hidden />
+                <h2 className="text-lg font-extrabold tracking-tight">Weekly trend</h2>
               </div>
-              <div className="overflow-x-auto pb-2">
-                <table className="w-full min-w-[600px] text-sm">
-                  <thead>
-                    <tr className="text-left text-xs font-bold text-text-tertiary uppercase tracking-wider border-b border-subtle">
-                      <th className="py-2 pr-4">Habit</th>
-                      <th className="py-2 pr-4">Rate</th>
-                      <th className="py-2 pr-4">Sessions</th>
-                      <th className="py-2 pr-4">Current Streak</th>
-                      <th className="py-2">Longest Streak</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(data.habitPerformance || []).map((h: any) => (
-                      <tr key={h.habitId} className="border-b border-subtle/50 hover:bg-background transition-colors">
-                        <td className="py-3 pr-4 font-medium text-text-primary">
-                          <a href={`/habits/${h.habitId}`} className="hover:text-emerald-600 hover:underline">{h.name}</a>
-                        </td>
-                        <td className="py-3 pr-4">
-                          <span className={`font-extrabold ${h.rate >= 80 ? 'text-emerald-600' : h.rate >= 50 ? 'text-amber-600' : 'text-red-500'}`}>{h.rate}%</span>
-                        </td>
-                        <td className="py-3 pr-4 text-text-secondary">{h.sessions}</td>
-                        <td className="py-3 pr-4 text-text-secondary">{h.currentStreak} days</td>
-                        <td className="py-3 text-text-secondary">{h.longestStreak} days</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </Card>
-
-            {/* Insights */}
-            <Card className="p-6 mb-6">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-50 flex items-center justify-center dark:bg-amber-900/20 shrink-0">
-                  <TrendingUp size={20} className="text-amber-600" />
-                </div>
-                <div>
-                  <h3 className="text-base font-extrabold tracking-tight">Insights Based on Real Data</h3>
-                  <p className="text-sm text-text-secondary mt-2 leading-relaxed">
-                    Over the last {rangeDays} days, you completed <strong>{data.totalCompletions ?? 0}</strong> scheduled habits across <strong>{data.scheduledCount ?? 0}</strong> active habits.
-                    Your best performing habit is <strong>{data.bestHabitName ?? '--'}</strong>{data.weakestHabitName ? ` and <strong>${data.weakestHabitName}</strong> may need attention.` : '.'}
-                    You are most consistent on <strong>{data.mostConsistentWeekdayName ?? '--'}s</strong>.
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {data.categoryPerformance && data.categoryPerformance.length > 0 && (
-                      <span className="text-xs bg-emerald-50 dark:bg-emerald-900/10 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full font-medium">Top category: {data.categoryPerformance.sort((a: any, b: any) => b.rate - a.rate)[0]?.categoryName || '--'} ({data.categoryPerformance.sort((a: any, b: any) => b.rate - a.rate)[0]?.rate || 0}%)</span>
-                    )}
-                    <span className="text-xs bg-indigo-50 dark:bg-indigo-900/10 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full font-medium">Best month: {data.bestMonthName}</span>
+              <div className="flex h-40 items-end gap-2 overflow-x-auto pb-2" role="img" aria-label="Weekly completion rate">
+                {data.weeklyTrend.map((week) => (
+                  <div key={week.weekStart} className="flex min-w-[36px] flex-1 flex-col items-center gap-1">
+                    <div className="flex w-full flex-1 items-end">
+                      <div
+                        className="w-full rounded-t-md bg-gradient-to-t from-emerald-500 to-emerald-300 dark:from-emerald-600 dark:to-emerald-400"
+                        style={{ height: `${Math.max(3, week.percent)}%` }}
+                        title={`${week.label}: ${week.percent}%`}
+                      />
+                    </div>
+                    <span className="text-[10px] text-text-tertiary">{week.label}</span>
+                    <span className="text-[10px] font-bold text-text-primary">{week.percent}%</span>
                   </div>
-                </div>
+                ))}
               </div>
+              <p className="mt-3 text-xs text-text-tertiary">Weekly obligations met, including weekly quotas.</p>
             </Card>
+
+            <Card className="mb-6 p-6">
+              <h2 className="mb-4 flex items-center gap-2 text-lg font-extrabold tracking-tight">
+                <Target size={20} className="text-indigo-500" aria-hidden /> Habit performance
+              </h2>
+              {data.habitPerformance.length === 0 ? (
+                <p className="text-sm text-text-secondary">No active habits.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <caption className="sr-only">Completion rate and streaks per habit</caption>
+                    <thead>
+                      <tr className="text-xs uppercase tracking-wider text-text-tertiary">
+                        <th scope="col" className="pb-2 font-bold">Habit</th>
+                        <th scope="col" className="pb-2 text-right font-bold">Rate</th>
+                        <th scope="col" className="pb-2 text-right font-bold">Due</th>
+                        <th scope="col" className="pb-2 text-right font-bold">Done</th>
+                        <th scope="col" className="pb-2 text-right font-bold">Streak</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.habitPerformance.map((habit) => (
+                        <tr key={habit.habitId} className="border-t border-subtle">
+                          <td className="py-2 pr-3">
+                            <span className="block truncate font-semibold text-text-primary">{habit.name}</span>
+                          </td>
+                          <td className="py-2 text-right font-bold text-text-primary">{habit.rate}%</td>
+                          <td className="py-2 text-right text-text-secondary">{habit.scheduled}</td>
+                          <td className="py-2 text-right text-text-secondary">{habit.completed}</td>
+                          <td className="py-2 text-right text-text-secondary">
+                            <span className="inline-flex items-center gap-1">
+                              <Flame size={12} className="text-amber-500" aria-hidden />
+                              {habit.currentStreak}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+
+            {data.categoryPerformance.length > 1 && (
+              <Card className="p-6">
+                <h2 className="mb-4 text-lg font-extrabold tracking-tight">By category</h2>
+                <div className="space-y-2">
+                  {data.categoryPerformance.map((category) => (
+                    <div key={category.categoryId ?? 'none'} className="flex items-center gap-3">
+                      <span className="w-32 truncate text-xs font-semibold text-text-secondary">
+                        {category.categoryName}
+                      </span>
+                      <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-indigo-600"
+                          style={{ width: `${category.rate}%` }}
+                        />
+                      </div>
+                      <span className="w-20 text-right text-xs text-text-tertiary">{category.rate}%</span>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            )}
           </>
-        ) : (
-          <div className="p-8 text-center text-text-secondary">No data available. Start completing habits to see analytics.</div>
         )}
       </div>
     </AppShell>

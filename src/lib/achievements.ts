@@ -1,93 +1,118 @@
-import { supabase } from './supabase';
-import type { HabitType, HabitCompletion } from '../types';
+import type { AchievementDef, Habit, HabitCompletion } from '../types';
+import { buildCompletionIndex, completedDaysFor, type CompletionIndex } from './completions';
+import { calculateStreak, perfectDayRun } from './streaks';
+import type { DateKey } from './dates';
 
-export interface AchievementDef {
-  key: string;
-  title: string;
-  description: string;
-  icon_name: string;
-  xp_bonus: number;
-  category: string;
-}
-
+/**
+ * Achievement catalogue + progress derivation for the UI.
+ *
+ * Unlock decisions live in Postgres (`evaluate_achievements`) so they cannot be
+ * forged from the browser. Keys here must match the seed in
+ * supabase/migrations/0001_init.sql.
+ */
 export const ACHIEVEMENTS: AchievementDef[] = [
   { key: 'first_step', title: 'First Step', description: 'Complete your first habit.', icon_name: 'sprout', xp_bonus: 50, category: 'milestone' },
   { key: 'seven_day_warrior', title: '7-Day Warrior', description: 'Reach a 7-day streak on any habit.', icon_name: 'flame', xp_bonus: 100, category: 'streak' },
-  { key: 'thirty_day_warrior', title: '30-Day Warrior', description: 'Reach a 30-day streak.', icon_name: 'shield', xp_bonus: 300, category: 'streak' },
-  { key: 'perfect_week', title: 'Perfect Week', description: 'Complete all scheduled habits for 7 consecutive days.', icon_name: 'star', xp_bonus: 200, category: 'consistency' },
-  { key: 'century', title: 'Century', description: 'Reach a 100-day streak.', icon_name: 'trophy', xp_bonus: 500, category: 'streak' },
-  { key: 'comeback', title: 'Comeback', description: 'Complete a habit after a streak break of 3+ days.', icon_name: 'refresh', xp_bonus: 150, category: 'streak' },
-  { key: 'scholar', title: 'Scholar', description: 'Complete 100 academic habit sessions.', icon_name: 'book', xp_bonus: 200, category: 'habit' },
-  { key: 'iron_will', title: 'Iron Will', description: 'Complete 100 avoidance habit sessions.', icon_name: 'target', xp_bonus: 200, category: 'habit' },
+  { key: 'thirty_day_warrior', title: '30-Day Warrior', description: 'Reach a 30-day streak on any habit.', icon_name: 'shield', xp_bonus: 300, category: 'streak' },
+  { key: 'perfect_week', title: 'Perfect Week', description: 'Complete every scheduled habit 7 days in a row.', icon_name: 'star', xp_bonus: 200, category: 'consistency' },
+  { key: 'century', title: 'Century', description: 'Reach a 100-day streak on any habit.', icon_name: 'trophy', xp_bonus: 500, category: 'streak' },
+  { key: 'comeback', title: 'Comeback', description: 'Complete a habit after a break of 3+ days.', icon_name: 'refresh', xp_bonus: 150, category: 'streak' },
+  { key: 'scholar', title: 'Scholar', description: 'Complete 100 categorized habit sessions.', icon_name: 'book', xp_bonus: 200, category: 'habit' },
+  { key: 'iron_will', title: 'Iron Will', description: 'Maintain an avoidance habit 100 times.', icon_name: 'target', xp_bonus: 200, category: 'habit' },
 ];
 
-export async function evaluateAchievements(userId: string, habits: HabitType[], completions: HabitCompletion[]): Promise<string[]> {
-  const unlocked: string[] = [];
-  
-  // Check existing achievements
-  const { data: existing } = await supabase
-    .from('user_achievements')
-    .select('achievement_key')
-    .eq('user_id', userId);
-  const unlockedKeys = new Set(existing?.map((e) => e.achievement_key) || []);
+export interface AchievementStats {
+  totalCompletions: number;
+  bestStreak: number;
+  bestPerfectDayRun: number;
+  categorizedCompletions: number;
+  avoidanceCompletions: number;
+  comebackCount: number;
+}
 
-  for (const ach of ACHIEVEMENTS) {
-    if (unlockedKeys.has(ach.key)) continue;
+export function computeAchievementStats(
+  habits: readonly Habit[],
+  completions: readonly HabitCompletion[],
+  today: DateKey,
+  index: CompletionIndex = buildCompletionIndex(completions),
+): AchievementStats {
+  const habitById = new Map(habits.map((habit) => [habit.id, habit]));
 
-    let shouldUnlock = false;
-    switch (ach.key) {
-      case 'first_step':
-        shouldUnlock = completions.length > 0;
-        break;
-      case 'seven_day_warrior':
-        // Simplified streak check
-        shouldUnlock = completions.length >= 7;
-        break;
-      case 'thirty_day_warrior':
-        shouldUnlock = completions.length >= 30;
-        break;
-      case 'perfect_week':
-        // Would need full consistency check; simplified
-        shouldUnlock = false; // Calculated separately
-        break;
-      case 'century':
-        shouldUnlock = false;
-        break;
-      case 'comeback':
-        shouldUnlock = false;
-        break;
-      case 'scholar':
-        shouldUnlock = completions.filter((c) => {
-          const habitForCompletion = ([] as any[]).find((hab) => hab.id === c.habit_id);
-          return habitForCompletion?.category_id !== null;
-        }).length >= 100;
-        break;
-      case 'iron_will':
-        shouldUnlock = completions.filter((c) => {
-          const matchingHabit = habits.find((h2) => h2.id === c.habit_id);
-          return matchingHabit?.habit_type === 'avoidance';
-        }).length >= 100;
-        break;
-    }
+  let bestStreak = 0;
+  let comebackCount = 0;
 
-    if (shouldUnlock) {
-      unlocked.push(ach.key);
-      await supabase.from('user_achievements').insert({
-        user_id: userId,
-        achievement_key: ach.key,
-        earned_at: new Date().toISOString(),
-      }).select().single();
-      
-      // Award XP
-      await supabase.from('xp_transactions').insert({
-        user_id: userId,
-        amount: ach.xp_bonus,
-        reason: `achievement_bonus:${ach.key}`,
-        habit_completion_id: null,
-        created_at: new Date().toISOString(),
-      }).select().single();
+  for (const habit of habits) {
+    const days = completedDaysFor(habit.id, index);
+    const streak = calculateStreak(habit, days, { today });
+    bestStreak = Math.max(bestStreak, streak.longestStreak);
+
+    const sorted = [...days].sort();
+    for (let i = 1; i < sorted.length; i += 1) {
+      const gap = (new Date(`${sorted[i]}T00:00:00Z`).getTime() - new Date(`${sorted[i - 1]}T00:00:00Z`).getTime()) / 86_400_000;
+      if (gap >= 4) comebackCount += 1;
     }
   }
 
-  return unlocked;
+  let categorizedCompletions = 0;
+  let avoidanceCompletions = 0;
+  for (const completion of completions) {
+    const habit = habitById.get(completion.habit_id);
+    if (!habit) continue;
+    if (habit.category_id) categorizedCompletions += 1;
+    if (habit.habit_type === 'avoidance') avoidanceCompletions += 1;
+  }
+
+  return {
+    totalCompletions: index.size === 0 ? 0 : [...index.values()].reduce((sum, day) => sum + day.size, 0),
+    bestStreak,
+    bestPerfectDayRun: perfectDayRun(habits, index, today),
+    categorizedCompletions,
+    avoidanceCompletions,
+    comebackCount,
+  };
+}
+
+export interface AchievementState {
+  definition: AchievementDef;
+  unlocked: boolean;
+  earnedAt?: string;
+  progress: { current: number; target: number; label: string } | null;
+}
+
+export function achievementStates(
+  unlockedKeys: ReadonlyMap<string, string>,
+  stats: AchievementStats,
+): AchievementState[] {
+  return ACHIEVEMENTS.map((definition) => {
+    const earnedAt = unlockedKeys.get(definition.key);
+    return {
+      definition,
+      unlocked: Boolean(earnedAt),
+      earnedAt,
+      progress: progressFor(definition.key, stats),
+    };
+  });
+}
+
+function progressFor(key: string, stats: AchievementStats): AchievementState['progress'] {
+  switch (key) {
+    case 'first_step':
+      return { current: Math.min(1, stats.totalCompletions), target: 1, label: 'completions' };
+    case 'seven_day_warrior':
+      return { current: Math.min(7, stats.bestStreak), target: 7, label: 'day streak' };
+    case 'thirty_day_warrior':
+      return { current: Math.min(30, stats.bestStreak), target: 30, label: 'day streak' };
+    case 'century':
+      return { current: Math.min(100, stats.bestStreak), target: 100, label: 'day streak' };
+    case 'perfect_week':
+      return { current: Math.min(7, stats.bestPerfectDayRun), target: 7, label: 'perfect days in a row' };
+    case 'comeback':
+      return { current: Math.min(1, stats.comebackCount), target: 1, label: 'comebacks' };
+    case 'scholar':
+      return { current: Math.min(100, stats.categorizedCompletions), target: 100, label: 'categorized completions' };
+    case 'iron_will':
+      return { current: Math.min(100, stats.avoidanceCompletions), target: 100, label: 'avoidance completions' };
+    default:
+      return null;
+  }
 }

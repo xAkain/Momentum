@@ -1,226 +1,397 @@
-import { useState, useEffect } from 'react';
-import { Plus, Sparkles, TrendingUp, Zap } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowRight, Flame, Plus, Sparkles, Target, TrendingUp, Zap } from 'lucide-react';
 import { AppShell } from '../components/layout/AppShell';
 import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { HabitCard } from '../components/HabitCard';
 import { XPProgress } from '../components/XPProgress';
-import { getTodayCompletions } from '../lib/completions';
-import { xpForLevel, levelFromXP } from '../lib/xp';
-import { calculateStreak } from '../lib/streaks';
-import type { HabitType, HabitCompletion } from '../types';
+import { MilestoneToast } from '../components/MilestoneToast';
+import { useAuth } from '../context/AuthContext';
+import { useHabitData } from '../hooks/useHabitData';
+import { addDays, lastNDays, toDateKey } from '../lib/dates';
+import { calculateDailyConsistency, calculateStreak, perfectDayRun } from '../lib/streaks';
+import { completedDaysFor } from '../lib/completions';
+import { isScheduledOn, isWeeklyQuota, weeklyProgress } from '../lib/schedule';
+import { getUserTotalXP, getXPForDay } from '../lib/xp';
+import { computeAnalytics } from '../lib/analytics';
+import { buildInsights } from '../lib/insights';
+import { computeGoalProgress, GOAL_WINDOW_DAYS } from '../lib/goals';
+import { ACHIEVEMENTS } from '../lib/achievements';
+import { supabase } from '../lib/supabase';
+import type { Goal } from '../types';
 
 export function DashboardPage() {
-  const [habits, setHabits] = useState<HabitType[]>([]);
-  const [todayCompletions, setTodayCompletions] = useState<HabitCompletion[]>([]);
+  const { user, profile, today, timeZone } = useAuth();
+  const { habits, completions, index, loading, error, reload } = useHabitData({ rangeDays: 371, activeOnly: true });
+
   const [totalXP, setTotalXP] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [userName, setUserName] = useState('Friend');
+  const [xpToday, setXpToday] = useState(0);
+  const [goals, setGoals] = useState<(Goal & { linkedHabitIds: string[] })[]>([]);
+  const [unlockedToast, setUnlockedToast] = useState<string | null>(null);
 
-  const fetchData = async () => {
-    setLoading(true);
-    const { data: session } = await supabase.auth.getSession();
-    if (session.session) {
-      const { data: profile } = await supabase.from('profiles').select('display_name').eq('id', session.session.user.id).single();
-      if (profile?.display_name) setUserName(profile.display_name.split(' ')[0]);
+  const loadXP = useCallback(async () => {
+    if (!user) return;
+    const [total, todayXP] = await Promise.all([getUserTotalXP(user.id), getXPForDay(user.id, today)]);
+    setTotalXP(total);
+    setXpToday(todayXP);
+  }, [user, today]);
 
-      const { data: habitsData } = await supabase.from('habits').select('*').eq('user_id', session.session.user.id).eq('is_active', true).order('sort_order', { ascending: true });
-      setHabits(habitsData || []);
+  useEffect(() => {
+    void loadXP();
+  }, [loadXP]);
 
-      const completions = await getTodayCompletions(session.session.user.id);
-      setTodayCompletions(completions);
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    const load = async () => {
+      const { data } = await supabase
+        .from('goals')
+        .select('*')
+        .eq('user_id', user.id)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .limit(2);
+      const goalRows = (data ?? []) as Goal[];
+      if (goalRows.length === 0) {
+        if (active) setGoals([]);
+        return;
+      }
+      const { data: links } = await supabase
+        .from('goal_habits')
+        .select('goal_id, habit_id')
+        .in('goal_id', goalRows.map((goal) => goal.id));
+      const byGoal = new Map<string, string[]>();
+      for (const link of links ?? []) {
+        const list = byGoal.get(link.goal_id) ?? [];
+        list.push(link.habit_id);
+        byGoal.set(link.goal_id, list);
+      }
+      if (active) setGoals(goalRows.map((goal) => ({ ...goal, linkedHabitIds: byGoal.get(goal.id) ?? [] })));
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
-      const { data: xpData } = await supabase.from('xp_transactions').select('amount').eq('user_id', session.session.user.id);
-      const total = xpData ? xpData.reduce((sum: number, tx: any) => sum + (tx.amount || 0), 0) : 0;
-      setTotalXP(total);
+  const refresh = useCallback(async () => {
+    await reload();
+    await loadXP();
+  }, [reload, loadXP]);
+
+  const dueToday = useMemo(() => habits.filter((habit) => isScheduledOn(habit, today)), [habits, today]);
+  const completedToday = useMemo(() => new Set(index.get(today)?.keys() ?? []), [index, today]);
+  const todayStats = calculateDailyConsistency(habits, completedToday, today);
+
+  const bestStreak = useMemo(() => {
+    let best = { value: 0, unit: 'day' as 'day' | 'week', habit: '' };
+    for (const habit of habits) {
+      const streak = calculateStreak(habit, completedDaysFor(habit.id, index), { today });
+      if (streak.currentStreak > best.value) {
+        best = { value: streak.currentStreak, unit: streak.unit, habit: habit.name };
+      }
     }
-    setLoading(false);
+    return best;
+  }, [habits, index, today]);
+
+  const analytics = useMemo(
+    () => computeAnalytics({ habits, completions, rangeDays: 7, today }),
+    [habits, completions, today],
+  );
+  const insight = useMemo(() => buildInsights(analytics)[0] ?? null, [analytics]);
+
+  const weeklyBars = useMemo(() => {
+    const days = lastNDays(7, today);
+    return days.map((day) => {
+      const completedIds = new Set(index.get(day)?.keys() ?? []);
+      const consistency = calculateDailyConsistency(habits, completedIds, day);
+      return {
+        day,
+        label: new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`)),
+        percent: consistency.consistencyPercent,
+        scheduled: consistency.scheduledCount,
+      };
+    });
+  }, [habits, index, today]);
+
+  const perfectRun = useMemo(() => perfectDayRun(habits, index, today), [habits, index, today]);
+
+  const goalCards = useMemo(() => {
+    const from = addDays(today, -(GOAL_WINDOW_DAYS - 1));
+    return goals.map((goal) => {
+      const result = computeGoalProgress(habits, goal.linkedHabitIds, index, from, today);
+      return { goal, ...result };
+    });
+  }, [goals, habits, index, today]);
+
+  const weeklyHabits = habits.filter((habit) => isWeeklyQuota(habit) && !dueToday.includes(habit));
+
+  const greeting = useMemo(() => {
+    const hour = Number(
+      new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone }).format(new Date()),
+    );
+    if (hour < 12) return 'Good morning';
+    if (hour < 18) return 'Good afternoon';
+    return 'Good evening';
+  }, [timeZone]);
+
+  const handleUnlocked = (keys: string[]) => {
+    const definition = ACHIEVEMENTS.find((achievement) => achievement.key === keys[0]);
+    if (definition) setUnlockedToast(`${definition.title} — ${definition.description}`);
   };
-
-  useEffect(() => {
-    fetchData();
-  }, []);
-
-  const completedCount = todayCompletions.length;
-  const totalScheduled = habits.length;
-  const completionRate = totalScheduled > 0 ? Math.round((completedCount / totalScheduled) * 100) : 0;
-  const currentLevel = levelFromXP(totalXP);
-
-  // Real streak: max current streak across active habits
-  const [currentStreak, setCurrentStreak] = useState(0);
-  useEffect(() => {
-    const calcStreak = async () => {
-      let maxStreak = 0;
-      for (const h of habits) {
-        const { data: comps } = await supabase.from('habit_completions').select('*').eq('habit_id', h.id).gte('completed_at', new Date(new Date().setDate(new Date().getDate() - 60)).toISOString());
-        const result = calculateStreak(h, comps || []);
-        if (result.currentStreak > maxStreak) maxStreak = result.currentStreak;
-      }
-      setCurrentStreak(maxStreak);
-    };
-    if (habits.length > 0) calcStreak();
-  }, [habits]);
-
-  // Weekly progress: real aggregated consistency for last 7 days
-  const [weeklyData, setWeeklyData] = useState<{ label: string; percent: number }[]>([]);
-  useEffect(() => {
-    const calcWeekly = async () => {
-      const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-      const dataPoints = [];
-      for (let i = 0; i < 7; i++) {
-        const d = new Date();
-        d.setDate(d.getDate() - (6 - i));
-        const dayOfWeek = d.getDay();
-        let completed = 0;
-        let scheduled = 0;
-        for (const h of habits) {
-          if (!h.is_active || h.is_paused) continue;
-          const isScheduled = (() => {
-            if (h.rest_days?.includes(dayOfWeek)) return false;
-            switch (h.schedule_type) {
-              case 'daily': return true;
-              case 'weekdays': return dayOfWeek >= 1 && dayOfWeek <= 5;
-              case 'specific_days': return h.days_of_week?.includes(dayOfWeek) ?? false;
-              case 'weekly': return true;
-              case 'custom': return h.days_of_week?.includes(dayOfWeek) ?? false;
-              default: return true;
-            }
-          })();
-          if (isScheduled) {
-            scheduled++;
-            const { data: comps } = await supabase.from('habit_completions').select('id').eq('habit_id', h.id).gte('completed_at', new Date(d.setHours(0,0,0,0)).toISOString()).lt('completed_at', new Date(new Date(d).setDate(d.getDate() + 1)).toISOString());
-            if (comps && comps.length > 0) completed++;
-          }
-        }
-        const percent = scheduled > 0 ? Math.round((completed / scheduled) * 100) : 0;
-        dataPoints.push({ label: labels[i], percent });
-      }
-      setWeeklyData(dataPoints);
-    };
-    if (habits.length > 0) calcWeekly();
-  }, [habits]);
 
   return (
     <AppShell>
-      <div className="max-w-5xl mx-auto">
-        {/* Greeting */}
+      <div className="mx-auto max-w-5xl">
+        {unlockedToast && (
+          <MilestoneToast
+            title="Achievement unlocked"
+            message={unlockedToast}
+            onClose={() => setUnlockedToast(null)}
+          />
+        )}
+
         <div className="mb-8">
-          <h1 className="text-3xl md:text-5xl font-extrabold tracking-tight mb-2">Good morning, {userName}</h1>
-          <p className="text-text-secondary text-lg">Let's build some momentum today.</p>
+          <h1 className="mb-2 text-3xl font-extrabold tracking-tight md:text-5xl">
+            {greeting}, {profile?.display_name?.split(' ')[0] ?? 'friend'}
+          </h1>
+          <p className="text-lg text-text-secondary">
+            {dueToday.length === 0
+              ? 'Nothing is scheduled today. Rest is part of the plan.'
+              : `${todayStats.completedCount} of ${todayStats.scheduledCount} done today.`}
+          </p>
         </div>
 
-        {/* XP Progress + Milestone */}
         <div className="mb-8">
-          <XPProgress currentXP={totalXP} currentLevel={levelFromXP(totalXP)} nextLevelXP={xpForLevel(levelFromXP(totalXP) + 1)} />
+          <XPProgress totalXP={totalXP} />
         </div>
 
-        {/* Stats Row */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
+        <div className="mb-8 grid grid-cols-2 gap-3 md:grid-cols-4">
           <Card className="flex flex-col justify-center">
-            <div className="flex items-center gap-2 mb-1 text-amber-500">
-              <Zap size={18} strokeWidth={2.5} />
+            <div className="mb-1 flex items-center gap-2 text-amber-500">
+              <Flame size={18} strokeWidth={2.5} aria-hidden />
               <span className="text-xs font-bold uppercase tracking-wider text-text-tertiary">Streak</span>
             </div>
-            <p className="text-2xl md:text-3xl font-extrabold text-text-primary tracking-tight">{currentStreak} day{currentStreak !== 1 ? 's' : ''}</p>
+            <p className="text-2xl font-extrabold tracking-tight text-text-primary md:text-3xl">
+              {bestStreak.value} {bestStreak.value === 1 ? bestStreak.unit : `${bestStreak.unit}s`}
+            </p>
+            <p className="truncate text-xs text-text-tertiary">{bestStreak.habit || 'No streaks yet'}</p>
           </Card>
           <Card className="flex flex-col justify-center">
-            <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Level</p>
-            <p className="text-2xl md:text-3xl font-extrabold text-text-primary tracking-tight">{currentLevel}</p>
+            <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">XP today</p>
+            <p className="text-2xl font-extrabold tracking-tight text-text-primary md:text-3xl">{xpToday}</p>
+            <p className="text-xs text-text-tertiary">{totalXP} XP total</p>
           </Card>
           <Card className="flex flex-col justify-center">
-            <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">XP Today</p>
-            <p className="text-2xl md:text-3xl font-extrabold text-text-primary tracking-tight">{totalXP}</p>
+            <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Consistency</p>
+            <p className="text-2xl font-extrabold tracking-tight text-text-primary md:text-3xl">
+              {todayStats.scheduledCount > 0 ? `${todayStats.consistencyPercent}%` : '—'}
+            </p>
+            <p className="text-xs text-text-tertiary">
+              {todayStats.isPerfect ? 'Perfect day' : `${perfectRun} perfect in a row`}
+            </p>
           </Card>
           <Card className="flex flex-col justify-center">
-            <p className="text-xs font-bold text-text-tertiary uppercase tracking-wider mb-1">Completion</p>
-            <p className="text-2xl md:text-3xl font-extrabold text-text-primary tracking-tight">{completionRate}%</p>
+            <p className="mb-1 text-xs font-bold uppercase tracking-wider text-text-tertiary">Last 7 days</p>
+            <p className="text-2xl font-extrabold tracking-tight text-text-primary md:text-3xl">
+              {analytics.completionRate}%
+            </p>
+            <p className="text-xs text-text-tertiary">
+              {analytics.perfectDays} perfect {analytics.perfectDays === 1 ? 'day' : 'days'}
+            </p>
           </Card>
         </div>
 
-        {/* Action Section */}
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-xl md:text-2xl font-extrabold tracking-tight">Today's Habits</h2>
-          <a href="/habits/new"><Button variant="primary" size="sm" className="gap-1.5"><Plus size={16} strokeWidth={2.5} /> New</Button></a>
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-xl font-extrabold tracking-tight md:text-2xl">Today's habits</h2>
+          <Link to="/habits?new=1">
+            <Button variant="primary" size="sm" className="gap-1.5">
+              <Plus size={16} strokeWidth={2.5} aria-hidden /> New
+            </Button>
+          </Link>
         </div>
+
+        {error && (
+          <Card className="mb-4 border-red-200 bg-red-50 p-4 dark:border-red-900 dark:bg-red-900/10">
+            <p role="alert" className="text-sm font-medium text-red-700 dark:text-red-300">
+              {error}
+            </p>
+            <Button variant="outline" size="sm" className="mt-2" onClick={refresh}>
+              Retry
+            </Button>
+          </Card>
+        )}
 
         {loading ? (
-          <div className="grid md:grid-cols-2 gap-4">
-            {[1, 2].map((i) => (
-              <div key={i} className="h-40 bg-surface border border-subtle rounded-2xl animate-pulse" />
+          <div className="grid gap-4 md:grid-cols-2">
+            {[1, 2].map((key) => (
+              <div key={key} className="h-40 animate-pulse rounded-2xl border border-subtle bg-surface" />
             ))}
           </div>
         ) : habits.length === 0 ? (
-          <div className="bg-surface border border-subtle rounded-3xl p-10 md:p-14 text-center shadow-sm">
-            <div className="w-16 h-16 rounded-2xl bg-emerald-50 flex items-center justify-center mx-auto mb-6 dark:bg-emerald-900/20">
-              <Sparkles size={28} className="text-emerald-600" strokeWidth={2} />
+          <div className="rounded-3xl border border-subtle bg-surface p-10 text-center shadow-sm md:p-14">
+            <div className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-2xl bg-emerald-50 dark:bg-emerald-900/20">
+              <Sparkles size={28} className="text-emerald-600" strokeWidth={2} aria-hidden />
             </div>
-            <h3 className="text-2xl md:text-3xl font-extrabold tracking-tight mb-3">Your momentum starts here.</h3>
-            <p className="text-text-secondary mb-8 max-w-md mx-auto leading-relaxed">Create your first habit and start building consistency. Every completion earns real XP.</p>
-            <a href="/habits/new">
-              <Button variant="primary" size="lg" className="gap-2">Create Your First Habit <Plus size={18} /></Button>
-            </a>
+            <h3 className="mb-3 text-2xl font-extrabold tracking-tight md:text-3xl">Your momentum starts here</h3>
+            <p className="mx-auto mb-8 max-w-md leading-relaxed text-text-secondary">
+              Create your first habit and start building consistency. Every completion earns real XP.
+            </p>
+            <Link to="/habits?new=1">
+              <Button variant="primary" size="lg" className="gap-2">
+                Create your first habit <Plus size={18} aria-hidden />
+              </Button>
+            </Link>
           </div>
         ) : (
-          <div className="grid md:grid-cols-2 gap-4">
-            {habits.map((h) => (
-              <HabitCard
-                key={h.id}
-                habit={h}
-                todayCompletion={todayCompletions.find((c) => c.habit_id === h.id)}
-                onUpdated={fetchData}
-              />
-            ))}
+          <div className="grid gap-4 md:grid-cols-2">
+            {dueToday.map((habit) => {
+              const streak = calculateStreak(habit, completedDaysFor(habit.id, index), { today });
+              const quota = isWeeklyQuota(habit)
+                ? weeklyProgress(habit, completedDaysFor(habit.id, index), today).completed
+                : undefined;
+              return (
+                <HabitCard
+                  key={habit.id}
+                  habit={habit}
+                  completion={index.get(today)?.get(habit.id)}
+                  streak={streak.currentStreak}
+                  streakUnit={streak.unit}
+                  weeklyCompleted={quota}
+                  onChanged={refresh}
+                  onUnlocked={handleUnlocked}
+                />
+              );
+            })}
+
+            {dueToday.length === 0 && (
+              <Card className="md:col-span-2">
+                <p className="text-sm text-text-secondary">
+                  No scheduled habits today. You can still log a weekly habit or rest — both keep momentum.
+                </p>
+              </Card>
+            )}
           </div>
         )}
 
-        {/* Weekly Progress */}
-        <div className="mt-8 mb-4">
-          <Card>
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-bold tracking-tight">Weekly Progress</h3>
-              <Badge variant="info">This Week</Badge>
+        {weeklyHabits.length > 0 && (
+          <section className="mt-8">
+            <h2 className="mb-3 text-sm font-extrabold uppercase tracking-wider text-text-tertiary">
+              Weekly quotas
+            </h2>
+            <div className="grid gap-3 md:grid-cols-2">
+              {weeklyHabits.map((habit) => {
+                const days = completedDaysFor(habit.id, index);
+                const quota = weeklyProgress(habit, days, today);
+                const streak = calculateStreak(habit, days, { today });
+                return (
+                  <HabitCard
+                    key={habit.id}
+                    habit={habit}
+                    completion={index.get(today)?.get(habit.id)}
+                    streak={streak.currentStreak}
+                    streakUnit={streak.unit}
+                    weeklyCompleted={quota.completed}
+                    onChanged={refresh}
+                    onUnlocked={handleUnlocked}
+                  />
+                );
+              })}
             </div>
-            <div className="flex items-end gap-3 h-32">
-              {(weeklyData.length > 0 ? weeklyData : [{label:'Mon',percent:0},{label:'Tue',percent:0},{label:'Wed',percent:0},{label:'Thu',percent:0},{label:'Fri',percent:0},{label:'Sat',percent:0},{label:'Sun',percent:0}]).map((w, i) => (
-                <div key={w.label || i} className="flex-1 flex flex-col items-center gap-2">
-                  <div className="w-full bg-emerald-100 dark:bg-emerald-900/20 rounded-t-md relative overflow-hidden" style={{ height: `${Math.max(10, w.percent)}%` }}>
-                    <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-emerald-500 to-emerald-300 dark:from-emerald-600 dark:to-emerald-400 rounded-t-md" style={{ height: '100%', opacity: 0.9 }} />
+          </section>
+        )}
+
+        <div className="mt-8 grid gap-4 md:grid-cols-2">
+          <Card>
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-base font-bold tracking-tight">Last 7 days</h3>
+              <Badge variant="info">This week</Badge>
+            </div>
+            <div className="flex h-32 items-end gap-3" role="img" aria-label="Consistency for the last seven days">
+              {weeklyBars.map((bar) => (
+                <div key={bar.day} className="flex flex-1 flex-col items-center gap-2">
+                  <div className="relative w-full overflow-hidden rounded-t-md bg-emerald-100 dark:bg-emerald-900/20" style={{ height: '100%' }}>
+                    <div
+                      className="absolute bottom-0 left-0 right-0 rounded-t-md bg-gradient-to-t from-emerald-500 to-emerald-300 dark:from-emerald-600 dark:to-emerald-400"
+                      style={{ height: `${Math.max(2, bar.percent)}%` }}
+                    />
                   </div>
-                  <span className="text-[10px] font-medium text-text-tertiary">{w.label}</span>
+                  <span className="text-[10px] font-medium text-text-tertiary">{bar.label}</span>
+                  <span className="sr-only">
+                    {bar.scheduled} scheduled, {bar.percent}% completed
+                  </span>
                 </div>
               ))}
             </div>
-            <div className="flex items-center gap-2 mt-4 text-xs text-text-secondary">
-              <TrendingUp size={14} className="text-emerald-500" />
-              <span>Based on actual habit history. Real aggregated consistency data.</span>
-            </div>
+            <p className="mt-4 flex items-center gap-2 text-xs text-text-secondary">
+              <TrendingUp size={14} className="text-emerald-500" aria-hidden />
+              Percentage of scheduled habits completed each day.
+            </p>
+          </Card>
+
+          <Card>
+            <h3 className="mb-3 text-base font-extrabold tracking-tight">Key insight</h3>
+            {insight ? (
+              <p className="text-sm leading-relaxed text-text-secondary">{insight.insight}</p>
+            ) : (
+              <p className="text-sm text-text-secondary">Complete a few habits to unlock insights.</p>
+            )}
+            <Link to="/weekly-review" className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 hover:underline">
+              Open weekly review <ArrowRight size={12} aria-hidden />
+            </Link>
           </Card>
         </div>
 
-        {/* Goals Preview */}
-        <div className="mt-4 grid md:grid-cols-2 gap-4">
-          <Card className="p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-base font-extrabold tracking-tight">Goals</h3>
-              <a href="/goals" className="text-xs font-semibold text-emerald-600 hover:underline">View all</a>
+        <div className="mt-4">
+          <Card>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="flex items-center gap-2 text-base font-extrabold tracking-tight">
+                <Target size={16} className="text-indigo-500" aria-hidden /> Goals
+              </h3>
+              <Link to="/goals" className="text-xs font-semibold text-emerald-600 hover:underline">
+                View all
+              </Link>
             </div>
-            <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-background border border-subtle">
-                <p className="text-xs font-bold text-text-tertiary">Become Interview-Ready in DSA</p>
-                <p className="text-sm font-extrabold text-text-primary">72% complete</p>
-                <div className="h-2 rounded-full bg-surface-subtle overflow-hidden mt-2"><div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600" style={{ width: '72%' }} /></div>
-              </div>
-            </div>
-          </Card>
-
-          {/* Key Insight */}
-          <Card className="p-5">
-            <h3 className="text-base font-extrabold tracking-tight mb-3">Key Insight</h3>
-            <p className="text-sm text-text-secondary leading-relaxed">Over the last 7 days, your completion rate is {completionRate}%. Your best performing habit is <strong>DSA Practice</strong> and you are most consistent on <strong>Wednesdays</strong>.</p>
+            {goalCards.length === 0 ? (
+              <p className="text-sm text-text-secondary">
+                No goals yet. Link habits to a goal to track how daily actions add up.
+              </p>
+            ) : (
+              <ul className="space-y-3">
+                {goalCards.map(({ goal, progress, habits: linked }) => (
+                  <li key={goal.id} className="rounded-xl border border-subtle bg-background p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-xs font-bold text-text-tertiary">{goal.title}</p>
+                      <span className="text-sm font-extrabold text-text-primary">{progress}%</span>
+                    </div>
+                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-surface-subtle">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-emerald-600"
+                        style={{ width: `${progress}%` }}
+                      />
+                    </div>
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      {linked.length > 0 ? `${linked.length} linked habits · 30-day consistency` : 'No habits linked yet'}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
           </Card>
         </div>
+
+        {goals.length > 0 && goalCards.every((card) => card.habits.length === 0) && (
+          <p className="mt-3 text-xs text-text-tertiary">
+            Tip: open a goal and link habits to see real progress here.
+          </p>
+        )}
+
+        <p className="mt-6 flex items-center gap-1.5 text-xs text-text-tertiary">
+          <Zap size={12} aria-hidden /> Streaks and XP are calculated from {toDateKey(new Date(), timeZone)} in{' '}
+          {timeZone}.
+        </p>
       </div>
     </AppShell>
   );

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint, typecheck, test, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Validate SQL migration parses
+        run: |
+          npm install --no-save pglast 2>/dev/null || true
+          if command -v python3 >/dev/null && python3 -c "import pglast" 2>/dev/null; then
+            python3 - <<'PY'
+          import glob, pglast
+          for path in glob.glob("supabase/migrations/*.sql"):
+              pglast.parse_sql(open(path).read())
+              print(f"OK {path}")
+          PY
+          else
+            echo "pglast unavailable; skipping SQL parse check"
+          fi

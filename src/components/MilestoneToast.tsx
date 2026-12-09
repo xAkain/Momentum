@@ -1,25 +1,42 @@
-import { Trophy } from 'lucide-react';
+import { useEffect } from 'react';
+import { Trophy, X } from 'lucide-react';
 
 interface MilestoneToastProps {
-  milestone: string;
+  title: string;
   message: string;
-  onClose?: () => void;
+  onClose: () => void;
+  autoDismissMs?: number;
 }
 
-export function MilestoneToast({ milestone, message, onClose }: MilestoneToastProps) {
+/** Announcement toast for achievements/milestones (polite live region). */
+export function MilestoneToast({ title, message, onClose, autoDismissMs = 6000 }: MilestoneToastProps) {
+  useEffect(() => {
+    const timer = window.setTimeout(onClose, autoDismissMs);
+    return () => window.clearTimeout(timer);
+  }, [onClose, autoDismissMs, title]);
+
   return (
-    <div className="fixed top-6 left-1/2 -translate-x-1/2 z-[70] bg-surface border border-subtle rounded-2xl shadow-2xl px-6 py-4 max-w-md animate-in slide-in-from-top-2">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed top-6 left-1/2 z-[70] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-subtle bg-surface px-6 py-4 shadow-2xl"
+    >
       <div className="flex items-start gap-3">
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center shrink-0 shadow-md shadow-amber-500/20">
-          <Trophy size={20} className="text-white" strokeWidth={2.5} />
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 shadow-md shadow-amber-500/20">
+          <Trophy size={20} className="text-white" strokeWidth={2.5} aria-hidden />
         </div>
-        <div className="flex-1 min-w-0">
-          <h3 className="text-sm font-extrabold text-text-primary tracking-tight">{milestone}</h3>
-          <p className="text-xs text-text-secondary mt-1 leading-relaxed">{message}</p>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-extrabold text-text-primary tracking-tight">{title}</h3>
+          <p className="mt-1 text-xs leading-relaxed text-text-secondary">{message}</p>
         </div>
-        {onClose && (
-          <button onClick={onClose} className="text-xs text-text-tertiary hover:text-text-primary font-medium" aria-label="Close">Done</button>
-        )}
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg p-1 text-text-tertiary hover:text-text-primary"
+          aria-label="Dismiss notification"
+        >
+          <X size={16} aria-hidden />
+        </button>
       </div>
     </div>
   );
