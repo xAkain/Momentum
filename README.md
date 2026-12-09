@@ -52,7 +52,7 @@ VITE_SUPABASE_ANON_KEY=YOUR-ANON-KEY
 
 `.env` is git-ignored. Only the anon/public key belongs here — never the `service_role` key.
 
-### 3. Apply the database migration
+### 3. Apply the database migrations
 
 Either with the Supabase CLI:
 
@@ -61,9 +61,11 @@ supabase link --project-ref <your-project-ref>
 supabase db push
 ```
 
-or by pasting [`supabase/migrations/20261209000000_init.sql`](supabase/migrations/20261209000000_init.sql) into the dashboard **SQL editor** and running it.
+or by pasting every file in [`supabase/migrations`](supabase/migrations) into the dashboard **SQL editor** in filename order and running them.
 
-The migration is self-contained: it creates the enums, tables, indexes, the `handle_new_user` trigger (profile + settings on signup), the XP/achievement functions, seeded achievement definitions and every RLS policy. It is safe to re-run.
+The migrations are self-contained and idempotent: they create the enums, tables, indexes, the `handle_new_user` trigger (profile + settings on signup), the XP/achievement functions, seeded achievement definitions, every RLS policy and the table privileges needed by the `authenticated` role.
+
+> If an existing database shows `permission denied for table categories`, apply [`supabase/migrations/20261209000001_fix_table_grants.sql`](supabase/migrations/20261209000001_fix_table_grants.sql) (or run `supabase db push`). RLS filters rows but does not itself grant `SELECT`/`INSERT` privileges.
 
 ### 4. Auth settings
 
@@ -88,7 +90,7 @@ If the env vars are missing or still placeholders, the app renders a setup scree
 | `npm run dev` | Vite dev server (binds `0.0.0.0`) |
 | `npm run build` | Typecheck (`tsc -b`) + production build |
 | `npm run preview` | Serve the production build |
-| `npm test` | Vitest unit + DOM smoke tests (82 tests) |
+| `npm test` | Vitest unit, migration-grant and DOM smoke tests (85 tests) |
 | `npm run test:watch` | Vitest in watch mode |
 | `npm run typecheck` | TypeScript only |
 | `npm run lint` | Oxlint |

@@ -700,14 +700,55 @@ create policy "settings_own" on public.settings
 
 -- -----------------------------------------------------------------------------
 -- Grants (defence in depth on top of RLS)
+--
+-- RLS only filters rows; it does not grant table privileges. Supabase projects
+-- are not guaranteed to apply their default table grants to objects created
+-- from the SQL editor, so every privilege the client needs is explicit here.
+-- Without these, queries fail with "permission denied for table categories".
 -- -----------------------------------------------------------------------------
 grant usage on schema public to anon, authenticated;
+
+revoke all on
+  public.profiles,
+  public.categories,
+  public.habits,
+  public.habit_completions,
+  public.goals,
+  public.goal_habits,
+  public.achievements,
+  public.user_achievements,
+  public.xp_transactions,
+  public.notifications,
+  public.settings,
+  public.user_xp_totals
+  from anon;
+
+-- User-owned tables: normal DML is safe because every policy is scoped to
+-- auth.uid() (or through an owned goal).
+grant select, insert, update, delete on
+  public.profiles,
+  public.categories,
+  public.habits,
+  public.habit_completions,
+  public.goals,
+  public.goal_habits,
+  public.notifications,
+  public.settings
+  to authenticated;
+
+-- Achievements and XP records are read-only for clients. The security_invoker
+-- view also requires SELECT on its base table.
 grant select on public.achievements to anon, authenticated;
+grant select on public.xp_transactions, public.user_achievements to authenticated;
 grant select on public.user_xp_totals to authenticated;
 grant execute on function public.evaluate_achievements(date) to authenticated;
 
-revoke insert, update, delete on public.xp_transactions from anon, authenticated;
-revoke insert, update, delete on public.user_achievements from anon, authenticated;
-revoke insert, update, delete on public.achievements from anon, authenticated;
+-- XP and achievements are written only by SECURITY DEFINER triggers/functions.
+revoke insert, update, delete, truncate on
+  public.achievements,
+  public.user_achievements,
+  public.xp_transactions,
+  public.user_xp_totals
+  from anon, authenticated;
 
 commit;
