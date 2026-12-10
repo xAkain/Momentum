@@ -57,7 +57,10 @@ export function AuthPage() {
         const { data, error } = await supabase.auth.signUp({
           email: email.trim(),
           password,
-          options: { data: { display_name: displayName.trim() || email.split('@')[0] } },
+          options: {
+            data: { display_name: displayName.trim() || email.split('@')[0] },
+            emailRedirectTo: `${window.location.origin}/auth`,
+          },
         });
         if (error) throw error;
 
@@ -76,7 +79,12 @@ export function AuthPage() {
         navigate(redirectTo, { replace: true });
       }
     } catch (error) {
-      const text = error instanceof Error ? error.message : 'Something went wrong.';
+      const raw = error instanceof Error ? error.message : 'Something went wrong.';
+      const lower = raw.toLowerCase();
+      const text =
+        lower.includes('rate limit') || lower.includes('security purposes')
+          ? 'Too many attempts right now. Please wait a minute and try again.'
+          : raw;
       setMessage({ tone: 'error', text });
     } finally {
       setLoading(false);

@@ -71,7 +71,10 @@ The migrations are self-contained and idempotent: they create the enums, tables,
 
 * Email confirmation is **on by default**. That is supported: signup shows "check your email" and the profile row is created by the database trigger, so nothing breaks while unconfirmed.
 * For instant local testing you can turn it off under **Authentication → Providers → Email**.
-* Add your site URL (e.g. `http://localhost:5173`) to **Authentication → URL Configuration** so password-reset links work.
+* **Production / shared deploys:** Supabase's built-in email service is development-only and heavily rate-limited (a few emails per hour). If you deploy the app and share it, sign-ups will fail with "email rate limit exceeded" once that limit is hit. Fix it one of two ways:
+  * **Recommended:** configure a custom SMTP provider under **Project Settings → Authentication → SMTP Settings** (Resend, Brevo, Postmark, SES, etc.). This is required for any real user-facing deployment.
+  * **Quick demo workaround:** turn off "Confirm email" under **Authentication → Providers → Email** so sign-up creates a session immediately with no confirmation email. Only use this for trusted/demo deployments, since addresses are not verified.
+* Add your site URL to **Authentication → URL Configuration** (e.g. `http://localhost:5173` for local dev, and your deployed URL like `https://your-app.vercel.app` for production). Add the same URL(s) to the **Redirect URLs** allow list so email-confirmation and password-reset links return to the right place.
 
 ### 5. Run
 
